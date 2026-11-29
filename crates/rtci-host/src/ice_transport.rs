@@ -59,11 +59,13 @@ use tokio::sync::mpsc;
 
 use crate::error::Error;
 use crate::error::ErrorKind;
-use crate::gate::GateExt;
+use crate::gate::GateToken;
 use crate::gate::NetGate;
 use crate::gate::Proto;
 use crate::gate::Reach;
 use crate::gate::ReachKind;
+use crate::gate_cache::GateCache;
+use crate::gate_cache::Verdicts;
 use crate::net_io::NetIo;
 use crate::net_io::UdpOpts;
 use crate::peer::PairCandidate;
@@ -126,7 +128,8 @@ struct IceCore {
 
 pub struct IceTransport {
   core: RefCell<IceCore>,
-  guard: Rc<dyn NetGate>,
+  /// The permission gate, with the answers it gave this transport.
+  gate: Rc<GateCache>,
   /// The socket factory (`gather()` binds through it).
   io: Rc<dyn NetIo>,
   /// Ops -> driver: there is something to flush.
@@ -157,7 +160,8 @@ impl IceTransport {
     let agent = Agent::new(Instant::now(), Arc::new(config), provider)
       .map_err(rtc_err)?;
     let (recv_tx, recv_rx) = mpsc::channel(RECV_QUEUE);
-    Ok(Rc::new(Self {
+    let gate = GateCache::new(guard);
+    let transport = Rc::new(Self {
       core: RefCell::new(IceCore {
         agent,
         endpoints: Vec::new(),
@@ -168,14 +172,22 @@ impl IceTransport {
         recv_tx,
         recv_rx: Some(recv_rx),
       }),
-      guard,
+      gate,
       io,
       wake: Notify::new(),
       events_ready: Notify::new(),
       cancel: Cancel::new(),
       closed: Cell::new(false),
       driver_started: Cell::new(false),
-    }))
+    });
+    // An answer lets held-back sends go: the driver tries them again.
+    let weak = Rc::downgrade(&transport);
+    transport.gate.set_on_answer(move || {
+      if let Some(transport) = weak.upgrade() {
+        transport.poke();
+      }
+    });
+    Ok(transport)
   }
 
   /// `getLocalParameters()`: `(usernameFragment, password)`.
@@ -195,57 +207,75 @@ impl IceTransport {
         "The RTCIceTransport is closed".to_string(),
       ));
     }
-    if !relay_only {
-      for ip in host_addresses(&*self.guard) {
-        let addr = SocketAddr::new(ip, 0);
-        let socket = match self.io.bind_udp(addr, UdpOpts::for_addr(addr)) {
-          Ok(s) => Rc::new(s),
-          Err(e) => {
-            log::debug!("webrtc: RTCIceTransport bind on {ip}: {e}");
-            continue;
-          }
-        };
-        let Ok(local) = socket.local_addr() else {
+    // Two-phase: the binds wait for the gate (ready at once with a gate
+    // that decides, which then gathers here, as before).
+    let finish = Box::pin(Self::finish_gather(self.clone(), relay_only));
+    if let Err(pending) = crate::rt::poll_now(finish) {
+      crate::rt::spawn(pending.or_cancel(self.cancel.clone()));
+    }
+    Ok(())
+  }
+
+  /// `gather()` once the gate answered for the host addresses.
+  async fn finish_gather(self: Rc<Self>, relay_only: bool) {
+    let hosts = if relay_only {
+      Vec::new()
+    } else {
+      host_addresses(&Verdicts::Cache(self.gate.clone())).await
+    };
+    if self.closed.get() {
+      return;
+    }
+    for (ip, token) in hosts {
+      let addr = SocketAddr::new(ip, 0);
+      let socket = match self.io.bind_udp(&token, addr, UdpOpts::for_addr(addr))
+      {
+        Ok(s) => Rc::new(s),
+        Err(e) => {
+          log::debug!("webrtc: RTCIceTransport bind on {ip}: {e}");
           continue;
-        };
-        let candidate = CandidateHostConfig {
-          base_config: CandidateConfig {
-            network: "udp".to_owned(),
-            address: local.ip().to_string(),
-            port: local.port(),
-            component: 1,
-            ..Default::default()
-          },
+        }
+      };
+      let Ok(local) = socket.local_addr() else {
+        continue;
+      };
+      let candidate = CandidateHostConfig {
+        base_config: CandidateConfig {
+          network: "udp".to_owned(),
+          address: local.ip().to_string(),
+          port: local.port(),
+          component: 1,
           ..Default::default()
-        }
-        .new_candidate_host();
-        let mut core = self.core.borrow_mut();
-        let candidate = match candidate {
-          Ok(c) => c,
-          Err(e) => {
-            log::debug!("webrtc: RTCIceTransport candidate on {local}: {e}");
-            continue;
-          }
-        };
-        let line = RTCIceCandidate::from(&candidate)
-          .to_json()
-          .map(|init| init.candidate);
-        if core.agent.add_local_candidate(candidate).is_err() {
+        },
+        ..Default::default()
+      }
+      .new_candidate_host();
+      let mut core = self.core.borrow_mut();
+      let candidate = match candidate {
+        Ok(c) => c,
+        Err(e) => {
+          log::debug!("webrtc: RTCIceTransport candidate on {local}: {e}");
           continue;
         }
-        if let Ok(line) = line {
-          core
-            .events
-            .push_back(IceEvent::Candidate { candidate: line });
-        }
-        spawn_reader(
-          socket.clone(),
-          local,
-          core.recv_tx.clone(),
-          self.cancel.clone(),
-        );
-        core.endpoints.push(Endpoint { socket, local });
+      };
+      let line = RTCIceCandidate::from(&candidate)
+        .to_json()
+        .map(|init| init.candidate);
+      if core.agent.add_local_candidate(candidate).is_err() {
+        continue;
       }
+      if let Ok(line) = line {
+        core
+          .events
+          .push_back(IceEvent::Candidate { candidate: line });
+      }
+      spawn_reader(
+        socket.clone(),
+        local,
+        core.recv_tx.clone(),
+        self.cancel.clone(),
+      );
+      core.endpoints.push(Endpoint { socket, local });
     }
     self
       .core
@@ -254,7 +284,7 @@ impl IceTransport {
       .push_back(IceEvent::GatheringComplete);
     self.ensure_driver();
     self.poke();
-    Ok(())
+    self.events_ready.notify_one();
   }
 
   /// `start()`: the remote ICE parameters and the role. A later call with
@@ -350,6 +380,7 @@ impl IceTransport {
       core.endpoints.clear();
       core.events.clear();
     }
+    self.gate.close();
     self.cancel.cancel();
     self.events_ready.notify_one();
   }
@@ -389,24 +420,27 @@ impl IceTransport {
 }
 
 impl IceCore {
-  /// The send-side permission gate: once per destination address.
-  fn permit(&mut self, guard: &dyn NetGate, addr: SocketAddr) -> bool {
+  /// The send-side permission gate: once per destination address. A
+  /// question still being asked drops the datagram (ICE retransmits; the
+  /// answer pokes the driver).
+  fn permit(&mut self, gate: &Rc<GateCache>, addr: SocketAddr) -> bool {
     if self.allowed.contains(&addr) {
       return true;
     }
     if self.refused.contains(&addr) {
       return false;
     }
-    match guard.check(&Reach::connect(ReachKind::SendTo, Proto::Udp, addr)) {
-      Ok(()) => {
+    match gate.lookup(&Reach::connect(ReachKind::SendTo, Proto::Udp, addr)) {
+      Some(Ok(_)) => {
         self.allowed.insert(addr);
         true
       }
-      Err(e) => {
+      Some(Err(e)) => {
         log::debug!("webrtc: RTCIceTransport may not send to {addr}: {e}");
         self.refused.insert(addr);
         false
       }
+      None => false,
     }
   }
 
@@ -414,11 +448,11 @@ impl IceCore {
   /// pair is reported before the `connected` it comes with (the agent
   /// queues them the other way round), so `getSelectedCandidatePair()`
   /// already answers when the state changes.
-  fn pump(&mut self, guard: &dyn NetGate) {
+  fn pump(&mut self, gate: &Rc<GateCache>) {
     while let Some(msg) = self.agent.poll_write() {
       let to = msg.transport.peer_addr;
       let local = msg.transport.local_addr;
-      if !self.permit(guard, to) {
+      if !self.permit(gate, to) {
         continue;
       }
       let Some(endpoint) = self.endpoints.iter().find(|e| e.local == local)
@@ -470,24 +504,30 @@ impl IceCore {
 /// The host addresses to gather on: `127.0.0.1` alone under
 /// `DENO_WEBRTC_LOOPBACK_ONLY=1` or without interface enumeration
 /// (`--allow-sys=networkInterfaces`), else the interface addresses the
-/// listen permission allows (`127.0.0.1` when there is none).
-fn host_addresses(guard: &dyn NetGate) -> Vec<IpAddr> {
+/// listen permission allows (`127.0.0.1` when there is none), each with
+/// the gate's token for its bind.
+async fn host_addresses(guard: &Verdicts<'_>) -> Vec<(IpAddr, GateToken)> {
   let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
   let mut out = Vec::new();
-  let listen = |ip: IpAddr| {
+  let listen = async |ip: IpAddr| {
     guard
-      .check(&Reach::bind(ReachKind::Bind, Proto::Udp, ip))
-      .is_ok()
+      .reach(Reach::bind(ReachKind::Bind, Proto::Udp, ip))
+      .await
+      .ok()
   };
-  if !crate::peer::loopback_only() && guard.check_interfaces().is_ok() {
+  if !crate::peer::loopback_only() && guard.interfaces().await.is_ok() {
     for ip in crate::peer::interface_addresses(None) {
-      if out.len() < MAX_HOSTS && listen(ip) {
-        out.push(ip);
+      if out.len() < MAX_HOSTS
+        && let Some(token) = listen(ip).await
+      {
+        out.push((ip, token));
       }
     }
   }
-  if out.is_empty() && listen(loopback) {
-    out.push(loopback);
+  if out.is_empty()
+    && let Some(token) = listen(loopback).await
+  {
+    out.push((loopback, token));
   }
   out
 }
@@ -536,7 +576,7 @@ async fn run_driver(
     }
     let (has_events, deadline) = {
       let mut core = transport.core.borrow_mut();
-      core.pump(&*transport.guard);
+      core.pump(&transport.gate);
       (!core.events.is_empty(), core.agent.poll_timeout())
     };
     if has_events {

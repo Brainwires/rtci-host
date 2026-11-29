@@ -69,6 +69,23 @@ fn new_peer() -> Rc<Peer> {
   .unwrap()
 }
 
+/// The outcome of a two-phase operation that finished already (its
+/// `opdone` is queued; with these tests' synchronous gates, before the call
+/// returned).
+fn op_outcome(peer: &Rc<Peer>, op: u32) -> Result<(), Error> {
+  let core = peer.core.borrow();
+  core
+    .events
+    .iter()
+    .find_map(|e| match e {
+      JsEvent::OpDone { op: id, error } if *id == op => {
+        Some(error.clone().map_or(Ok(()), Err))
+      }
+      _ => None,
+    })
+    .expect("the operation finished")
+}
+
 /// Collects events from `peer` until `done` returns true for one of them.
 async fn wait_for(
   peer: &Rc<Peer>,
@@ -346,15 +363,18 @@ async fn refused_remote_candidate_rejects() {
   b.create_data_channel("x", reliable()).unwrap();
   let offer = b.create_offer(false).unwrap();
   b.set_local_description("offer", offer.clone()).unwrap();
-  a.set_remote_description("offer", offer).unwrap();
-  let err = a
+  let op = a.set_remote_description("offer", offer).unwrap();
+  op_outcome(&a, op).unwrap();
+  let op = a
     .add_ice_candidate(
       "candidate:1 1 udp 2130706431 127.0.0.1 40000 typ host".to_string(),
       Some("0".to_string()),
       Some(0),
       None,
     )
-    .unwrap_err();
+    .unwrap();
+  // Refused through the operation's `opdone` (two-phase), not the call.
+  let err = op_outcome(&a, op).unwrap_err();
   assert!(
     matches!(
       err,
@@ -366,21 +386,25 @@ async fn refused_remote_candidate_rejects() {
     "{err:?}"
   );
   // mDNS and TCP candidates are accepted and skipped.
-  a.add_ice_candidate(
-    "candidate:2 1 udp 2130706431 0a1b2c3d.local 40001 typ host".to_string(),
-    Some("0".to_string()),
-    Some(0),
-    None,
-  )
-  .unwrap();
-  a.add_ice_candidate(
-    "candidate:3 1 tcp 2130706431 127.0.0.1 9 typ host tcptype active"
-      .to_string(),
-    Some("0".to_string()),
-    Some(0),
-    None,
-  )
-  .unwrap();
+  let op = a
+    .add_ice_candidate(
+      "candidate:2 1 udp 2130706431 0a1b2c3d.local 40001 typ host".to_string(),
+      Some("0".to_string()),
+      Some(0),
+      None,
+    )
+    .unwrap();
+  op_outcome(&a, op).unwrap();
+  let op = a
+    .add_ice_candidate(
+      "candidate:3 1 tcp 2130706431 127.0.0.1 9 typ host tcptype active"
+        .to_string(),
+      Some("0".to_string()),
+      Some(0),
+      None,
+    )
+    .unwrap();
+  op_outcome(&a, op).unwrap();
   a.close();
   b.close();
 }
@@ -731,16 +755,24 @@ fn port_range_binds_inside_it() {
     .enable_all()
     .build()
     .unwrap();
+  let token = crate::gate::GateToken::new(Reach::bind(
+    crate::ReachKind::Bind,
+    crate::Proto::Udp,
+    ip,
+  ));
   rt.block_on(async {
-    let a = crate::net::bind_in_range(&PlainNetIo, ip, (47300, 47301)).unwrap();
-    let b = crate::net::bind_in_range(&PlainNetIo, ip, (47300, 47301)).unwrap();
+    let a = crate::net::bind_in_range(&PlainNetIo, &token, ip, (47300, 47301))
+      .unwrap();
+    let b = crate::net::bind_in_range(&PlainNetIo, &token, ip, (47300, 47301))
+      .unwrap();
     let pa = a.local_addr().unwrap().port();
     let pb = b.local_addr().unwrap().port();
     assert!((47300..=47301).contains(&pa) && (47300..=47301).contains(&pb));
     assert_ne!(pa, pb);
     // The range is full.
     assert!(
-      crate::net::bind_in_range(&PlainNetIo, ip, (47300, 47301)).is_err()
+      crate::net::bind_in_range(&PlainNetIo, &token, ip, (47300, 47301))
+        .is_err()
     );
   });
 }

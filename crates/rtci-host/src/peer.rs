@@ -124,11 +124,13 @@ use tokio::sync::mpsc;
 use crate::ecn::EcnUdpSocket;
 use crate::error::Error;
 use crate::error::ErrorKind;
-use crate::gate::GateExt;
+use crate::gate::GateToken;
+use crate::gate::LocalBoxFuture;
 use crate::gate::NetGate;
 use crate::gate::Proto;
 use crate::gate::Reach;
 use crate::gate::ReachKind;
+use crate::gate_cache::GateCache;
 use crate::media::MediaState;
 use crate::net::MdnsMode;
 use crate::net::Network;
@@ -481,6 +483,17 @@ pub enum JsEvent<P = Payload> {
     width: Option<u32>,
     height: Option<u32>,
   },
+  /// A two-phase operation finished ([`Peer::set_remote_description`],
+  /// [`Peer::add_ice_candidate`]): `op` is the id the call returned, and
+  /// `error` (left out on success) its failure as
+  /// `{"kind": "NotCapable", "message": "..."}`, `kind` being an
+  /// [`ErrorKind::name`].
+  #[serde(rename = "opdone")]
+  OpDone {
+    op: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<Error>,
+  },
 }
 
 /// A received payload's bytes (a data channel message, an RTP packet, a
@@ -551,6 +564,7 @@ impl<P> JsEvent<P> {
       E::IceConnectionState { state } => E::IceConnectionState { state },
       E::ConnectionState { state } => E::ConnectionState { state },
       E::NegotiationNeeded => E::NegotiationNeeded,
+      E::OpDone { op, error } => E::OpDone { op, error },
       E::SctpState { state } => E::SctpState { state },
       E::DtlsState { state } => E::DtlsState { state },
       E::DataChannelOpen {
@@ -754,6 +768,8 @@ pub struct Core {
   /// ICE server URLs still being resolved / connected before their client
   /// exists.
   resolving: usize,
+  /// The first gathering waits for the gate's answers for its binds.
+  binds_pending: bool,
   srflx_seen: HashSet<SocketAddr>,
   pub(crate) events: VecDeque<JsEvent>,
   allowed: HashSet<SocketAddr>,
@@ -815,6 +831,8 @@ pub struct Core {
   this: Weak<Peer>,
   /// The socket factory (every socket the connection opens).
   pub(crate) io: Rc<dyn NetIo>,
+  /// The permission gate, with the answers it gave this connection.
+  gate: Rc<GateCache>,
   /// ICE-TCP connections by remote address.
   tcp_links: HashMap<SocketAddr, TcpLink>,
   /// Remote passive candidates being dialled, with the frames waiting for
@@ -828,8 +846,11 @@ pub struct Core {
   mdns_mode: MdnsMode,
   /// The mDNS socket, once opened.
   mdns_socket: Option<Rc<EcnUdpSocket>>,
-  /// Opening the mDNS socket failed (reported once).
+  /// Opening the mDNS socket failed (reported once), or the gate refused
+  /// it.
   mdns_failed: bool,
+  /// The gate's allow for the mDNS socket, once it gave one.
+  mdns_token: Option<GateToken>,
   /// 1:1 NAT in host mode is the engine's (`with_nat_1to1_ips`): a host
   /// candidate is added on its private address and announced on the public
   /// one, its base staying the private socket, so the addresses the engine
@@ -909,7 +930,16 @@ pub struct PeerDescriptions {
 
 pub struct Peer {
   pub(crate) core: RefCell<Core>,
-  guard: Rc<dyn NetGate>,
+  /// The permission gate, with the answers it gave this connection.
+  gate: Rc<GateCache>,
+  /// `setRemoteDescription` / `addIceCandidate` operations waiting, in
+  /// order, for the gate (or for the one before them).
+  ops: RefCell<VecDeque<(u32, PendingOp)>>,
+  /// The operation the ops task is running, if any.
+  current_op: Cell<Option<u32>>,
+  /// The ops task is running.
+  ops_running: Cell<bool>,
+  last_op: Cell<u32>,
   /// Ops -> driver: there is something to flush.
   wake: Notify,
   /// Driver -> `op_webrtc_pc_next_events`: `core.events` is not empty.
@@ -917,6 +947,18 @@ pub struct Peer {
   cancel: Cancel,
   closed: Cell<bool>,
   driver_started: Cell<bool>,
+}
+
+/// A queued two-phase operation (its outcome is the `opdone` event).
+type PendingOp = LocalBoxFuture<'static, Result<(), Error>>;
+
+/// When a remote description's line is given to the engine.
+enum Keep {
+  Always,
+  /// A candidate whose address the gate must allow (else the call fails).
+  Allowed(Reach),
+  /// A `.local` candidate: when the connection can resolve it.
+  Mdns,
 }
 
 pub(crate) fn rtc_err(e: impl std::fmt::Display) -> Error {
@@ -1226,17 +1268,25 @@ fn is_mdns_name(address: &str) -> bool {
 /// needs (listening on the wildcard address, sending to the mDNS group) and
 /// interface enumeration, without which the connection is on loopback and
 /// can't reach a LAN address anyway.
-fn mdns_permitted(guard: &dyn NetGate) -> Result<(), String> {
+///
+/// Asks in that order, each question once the one before is allowed; the
+/// token is the bind's.
+async fn mdns_permitted(gate: Rc<GateCache>) -> Result<GateToken, String> {
   if loopback_only() {
     return Err("DENO_WEBRTC_LOOPBACK_ONLY=1".to_string());
   }
-  guard.check_interfaces()?;
-  guard.check(&Reach::bind(
-    ReachKind::Mdns,
-    Proto::Udp,
-    IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-  ))?;
-  guard.check(&Reach::connect(ReachKind::Mdns, Proto::Udp, MDNS_DEST_ADDR))
+  gate.interfaces().await?;
+  let token = gate
+    .verdict(Reach::bind(
+      ReachKind::Mdns,
+      Proto::Udp,
+      IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+    ))
+    .await?;
+  gate
+    .verdict(Reach::connect(ReachKind::Mdns, Proto::Udp, MDNS_DEST_ADDR))
+    .await?;
+  Ok(token)
 }
 
 /// An `a=simulcast` value (RFC 8853 section 5.1: `<direction> <alt-list>
@@ -1706,12 +1756,15 @@ impl Core {
     });
   }
 
-  /// The send-side permission gate: once per destination address.
+  /// The send-side permission gate: once per destination address. A
+  /// question still being asked drops the datagram (counted as discarded
+  /// on send; ICE and DTLS retransmit, and the answer pokes the driver).
   fn permit(
     &mut self,
-    guard: &dyn NetGate,
     addr: SocketAddr,
+    kind: ReachKind,
     proto: Proto,
+    len: usize,
   ) -> bool {
     if self.allowed.contains(&addr) {
       return true;
@@ -1719,12 +1772,16 @@ impl Core {
     if self.refused.contains(&addr) {
       return false;
     }
-    match guard.check(&Reach::connect(ReachKind::SendTo, proto, addr)) {
-      Ok(()) => {
+    match self.gate.lookup(&Reach::connect(kind, proto, addr)) {
+      None => {
+        self.media.pacer_refusals.add(len);
+        false
+      }
+      Some(Ok(_)) => {
         self.allowed.insert(addr);
         true
       }
-      Err(message) => {
+      Some(Err(message)) => {
         self.refused.insert(addr);
         self.events.push_back(JsEvent::IceCandidateError {
           address: Some(addr.ip().to_string()),
@@ -2003,6 +2060,15 @@ impl Core {
     if self.tcp_links.len() + self.tcp_dialing.len() >= MAX_TCP_LINKS {
       return;
     }
+    // `permit` asked this dial's question (as a `TcpDial`): this is a cache
+    // hit, or the synchronous gate asked again.
+    let Some(Ok(token)) =
+      self
+        .gate
+        .lookup(&Reach::connect(ReachKind::TcpDial, Proto::Tcp, to))
+    else {
+      return;
+    };
     self.tcp_dialing.insert(to, vec![frame]);
     let bind = self.tcp_bind_ip(local.ip());
     if let Some(peer) = self.this.upgrade() {
@@ -2013,7 +2079,7 @@ impl Core {
         async move {
           let stream = tokio::time::timeout(
             TCP_CONNECT_TIMEOUT,
-            connect_tcp(&*io, bind, to),
+            connect_tcp(&*io, &token, bind, to),
           )
           .await;
           let Some(peer) = weak.upgrade() else {
@@ -2093,7 +2159,10 @@ impl Core {
         .flat_map(|e| e.hosts.clone())
         .collect()
     };
-    let socket = match self.io.bind_mdns(&hosts) {
+    let Some(token) = self.mdns_token.clone() else {
+      return false;
+    };
+    let socket = match self.io.bind_mdns(&token, &hosts) {
       Ok(socket) => Rc::new(EcnUdpSocket::plain(socket)),
       Err(e) => {
         self.mdns_failed = true;
@@ -2142,7 +2211,7 @@ impl Core {
   }
 
   /// Sends what the engine wants sent, through the socket or a TURN relay.
-  fn flush_engine_writes(&mut self, guard: &dyn NetGate) -> bool {
+  fn flush_engine_writes(&mut self) -> bool {
     let mut progressed = false;
     while let Some(msg) = self.pc.poll_write() {
       progressed = true;
@@ -2156,7 +2225,18 @@ impl Core {
         continue;
       }
       let tcp = msg.transport.transport_protocol == TransportProtocol::TCP;
-      if !self.permit(guard, to, if tcp { Proto::Tcp } else { Proto::Udp }) {
+      // The first frame to a remote passive candidate from an active one
+      // dials it: an ICE-TCP dial.
+      let (kind, proto) = if !tcp {
+        (ReachKind::SendTo, Proto::Udp)
+      } else if local.port() == ACTIVE_TCP_PORT
+        && !self.tcp_links.contains_key(&to)
+      {
+        (ReachKind::TcpDial, Proto::Tcp)
+      } else {
+        (ReachKind::SendTo, Proto::Tcp)
+      };
+      if !self.permit(to, kind, proto, msg.message.len()) {
         continue;
       }
       if !is_stun(&msg.message) {
@@ -2664,6 +2744,7 @@ impl Core {
   /// Ends gathering once every server answered or gave up.
   fn maybe_complete_gathering(&mut self) {
     if self.gathering != GatherPhase::Running
+      || self.binds_pending
       || self.resolving > 0
       || self.servers.iter().any(ServerClient::pending)
     {
@@ -2676,7 +2757,7 @@ impl Core {
   }
 
   /// One driver pass: loop until the engine and the clients are idle.
-  fn pump(&mut self, guard: &dyn NetGate) {
+  fn pump(&mut self) {
     let now = Instant::now();
     if self
       .ice_up_at
@@ -2699,7 +2780,7 @@ impl Core {
       }
     }
     for _ in 0..MAX_PUMP_ROUNDS {
-      let a = self.flush_engine_writes(guard);
+      let a = self.flush_engine_writes();
       let b = self.service_servers(now);
       self.maybe_complete_gathering();
       self.fail_without_pairs();
@@ -2936,29 +3017,51 @@ impl Peer {
     }
     // mDNS: what the network asks for (resolving the peer's `.local`
     // candidates by default, as browsers do), when it can be used here.
+    // A gate that hasn't answered yet leaves the connection resolving names
+    // only, once it allows (publishing them needs the socket now).
+    let gate = GateCache::new(guard);
     let mut mdns_note = None;
+    let mut mdns_token = None;
     let mdns_mode = match net.map(|n| n.mdns).unwrap_or_default() {
       MdnsMode::Off => MdnsMode::Off,
-      wanted => match mdns_permitted(&*guard) {
-        Ok(()) => wanted,
-        Err(why) => {
-          if wanted == MdnsMode::Gather {
-            mdns_note = Some(format!(
-              "Host candidates are not published under mDNS names: {why}"
-            ));
+      wanted => {
+        match crate::rt::poll_now(Box::pin(mdns_permitted(gate.clone()))) {
+          Ok(Ok(token)) => {
+            mdns_token = Some(token);
+            wanted
           }
-          MdnsMode::Off
+          Ok(Err(why)) => {
+            if wanted == MdnsMode::Gather {
+              mdns_note = Some(format!(
+                "Host candidates are not published under mDNS names: {why}"
+              ));
+            }
+            MdnsMode::Off
+          }
+          Err(_asked) => {
+            if wanted == MdnsMode::Gather {
+              mdns_note = Some(
+                "Host candidates are not published under mDNS names: the \
+                 permission gate has not answered yet"
+                  .to_string(),
+              );
+            }
+            MdnsMode::Resolve
+          }
         }
-      },
+      }
     };
     // Publishing names nobody could resolve would hide the host candidates
     // for nothing: the socket is opened first, and a failure keeps them
     // literal.
     let mut mdns_socket = None;
-    let mdns_mode = if mdns_mode == MdnsMode::Gather {
-      match io.bind_mdns(&interface_addresses(
-        net.and_then(|n| n.interfaces.as_deref()),
-      )) {
+    let mdns_mode = if mdns_mode == MdnsMode::Gather
+      && let Some(token) = &mdns_token
+    {
+      match io.bind_mdns(
+        token,
+        &interface_addresses(net.and_then(|n| n.interfaces.as_deref())),
+      ) {
         Ok(socket) => {
           mdns_socket = Some(Rc::new(EcnUdpSocket::plain(socket)));
           MdnsMode::Gather
@@ -3026,6 +3129,7 @@ impl Peer {
         servers: Vec::new(),
         gathering: GatherPhase::NotStarted,
         resolving: 0,
+        binds_pending: false,
         srflx_seen: HashSet::new(),
         events,
         allowed: HashSet::new(),
@@ -3057,6 +3161,7 @@ impl Peer {
         checking_since: None,
         this: this.clone(),
         io: io.clone(),
+        gate: gate.clone(),
         tcp_links: HashMap::new(),
         tcp_dialing: HashMap::new(),
         next_tcp_link: 0,
@@ -3064,16 +3169,29 @@ impl Peer {
         mdns_mode,
         mdns_socket: mdns_socket.clone(),
         mdns_failed: false,
+        mdns_token,
         engine_nat,
         answer_rewrite: None,
         remote_simulcast_lines: Vec::new(),
       }),
-      guard,
+      gate,
+      ops: RefCell::new(VecDeque::new()),
+      current_op: Cell::new(None),
+      ops_running: Cell::new(false),
+      last_op: Cell::new(0),
       wake: Notify::new(),
       events_ready: Notify::new(),
       cancel: Cancel::new(),
       closed: Cell::new(false),
       driver_started: Cell::new(false),
+    });
+    // An answer lets held-back sends go (the driver tries them again).
+    // Operations waiting on it hold their own futures.
+    let weak = Rc::downgrade(&peer);
+    peer.gate.set_on_answer(move || {
+      if let Some(peer) = weak.upgrade() {
+        peer.poke();
+      }
     });
     if let Some(socket) = mdns_socket {
       spawn_udp_reader_via(
@@ -3314,23 +3432,127 @@ impl Peer {
     }
   }
 
+  /// Runs `op` here when no operation is waiting and the gate answers at
+  /// once (its `opdone` is queued before this returns), else queues it
+  /// behind the others; returns its id.
+  fn submit_op(self: &Rc<Self>, op: PendingOp) -> u32 {
+    let id = self.last_op.get().wrapping_add(1);
+    self.last_op.set(id);
+    if self.ops_running.get() || !self.ops.borrow().is_empty() {
+      self.ops.borrow_mut().push_back((id, op));
+      return id;
+    }
+    match crate::rt::poll_now(op) {
+      Ok(result) => self.op_done(id, result),
+      Err(op) => {
+        self.ops.borrow_mut().push_back((id, op));
+        self.ops_running.set(true);
+        let peer = self.clone();
+        let cancel = self.cancel.clone();
+        crate::rt::spawn(async move {
+          let _ = Self::run_ops(peer).or_cancel(cancel).await;
+        });
+      }
+    }
+    id
+  }
+
+  /// Runs the queued operations in order (closing the connection cancels
+  /// this; `shutdown` reports the ones left).
+  async fn run_ops(peer: Rc<Self>) {
+    loop {
+      let next = peer.ops.borrow_mut().pop_front();
+      let Some((id, op)) = next else {
+        break;
+      };
+      peer.current_op.set(Some(id));
+      let result = op.await;
+      if peer.current_op.take() == Some(id) {
+        peer.op_done(id, result);
+      }
+    }
+    peer.ops_running.set(false);
+  }
+
+  /// Queues the `opdone` event for operation `op`.
+  fn op_done(&self, op: u32, result: Result<(), Error>) {
+    self.core.borrow_mut().events.push_back(JsEvent::OpDone {
+      op,
+      error: result.err(),
+    });
+    self.events_ready.notify_one();
+  }
+
+  fn check_open(&self) -> Result<(), Error> {
+    if self.closed.get() {
+      return Err(Error::new(
+        ErrorKind::InvalidState,
+        "RTCPeerConnection is closed".to_string(),
+      ));
+    }
+    Ok(())
+  }
+
+  /// Whether the connection can resolve `.local` candidates now, waiting
+  /// for the gate's answer for the mDNS socket if it was asked (and
+  /// opening the socket on the first allow).
+  async fn mdns_ready(self: &Rc<Self>) -> bool {
+    {
+      let core = self.core.borrow();
+      if core.mdns_socket.is_some() {
+        return true;
+      }
+      if core.mdns_mode == MdnsMode::Off || core.mdns_failed {
+        return false;
+      }
+    }
+    if self.core.borrow().mdns_token.is_none() {
+      match mdns_permitted(self.gate.clone()).await {
+        Ok(token) => self.core.borrow_mut().mdns_token = Some(token),
+        Err(why) => {
+          log::debug!("webrtc: mDNS is not used: {why}");
+          self.core.borrow_mut().mdns_failed = true;
+          return false;
+        }
+      }
+    }
+    if self.closed.get() {
+      return false;
+    }
+    self.core.borrow_mut().resolves_mdns()
+  }
+
   /// Checks every candidate the remote description carries and hands the
   /// engine a copy without the ones it can't use (see
   /// [`RemoteCandidate::Ignore`]). A refused address fails the whole call.
+  ///
+  /// Two-phase: an `Err` here is an argument error (a closed connection, an
+  /// oversized description, an invalid type, a malformed candidate). The
+  /// rest happens once the gate answered for every candidate (at once with
+  /// a gate that decides, before this returns), and its outcome is the
+  /// `opdone` event whose `op` is the id returned: no `error` when the
+  /// description was applied, else a [`ErrorKind::NotCapable`] refusal or
+  /// the engine's error. Operations complete in the order they were made.
   pub fn set_remote_description(
     self: &Rc<Self>,
     kind: &str,
     sdp: String,
-  ) -> Result<(), Error> {
+  ) -> Result<u32, Error> {
+    self.check_open()?;
     check_sdp_size(kind, &sdp)?;
-    let mut kept = String::with_capacity(sdp.len());
+    if !matches!(kind, "offer" | "answer" | "pranswer" | "rollback") {
+      return Err(Error::new(
+        ErrorKind::Type,
+        format!("'{kind}' is not a valid RTCSdpType"),
+      ));
+    }
+    // The lines the engine is given, each with the condition it is kept on.
+    let mut lines: Vec<(String, Keep)> = Vec::new();
     let mut simulcast_lines = Vec::new();
     let mut section_rids: Vec<String> = Vec::new();
-    let mut checked = Vec::new();
-    // A candidate kept without an address to check: a `.local` name, or an
-    // active TCP candidate.
+    // A candidate kept without an address to check: an active TCP one.
     let mut unchecked = false;
-    let (tcp, mut mdns) = {
+    let (tcp, mdns) = {
       let core = self.core.borrow();
       (core.ice_tcp(), core.mdns_mode != MdnsMode::Off)
     };
@@ -3391,149 +3613,174 @@ impl Peer {
       {
         let end = &line[line.trim_end().len()..];
         let engine_line = format!("a=simulcast:{deduped}");
-        kept.push_str(&engine_line);
-        kept.push_str(end);
+        lines.push((format!("{engine_line}{end}"), Keep::Always));
         simulcast_lines.push((engine_line, line.trim_end().to_string()));
         continue;
       }
       if let Some(value) = line.trim_end().strip_prefix("a=candidate:") {
-        match classify_remote_candidate(value, tcp, mdns)? {
+        let keep = match classify_remote_candidate(value, tcp, mdns)? {
           RemoteCandidate::Ignore => continue,
-          RemoteCandidate::Active => unchecked = true,
-          RemoteCandidate::Udp(addr) => {
-            self
-              .guard
-              .check(&Reach::connect(
-                ReachKind::RemoteCandidate,
-                Proto::Udp,
-                addr,
-              ))
-              .map_err(Error::not_capable)?;
-            checked.push(addr);
-          }
-          RemoteCandidate::Tcp(addr) => {
-            self
-              .guard
-              .check(&Reach::connect(
-                ReachKind::RemoteCandidate,
-                Proto::Tcp,
-                addr,
-              ))
-              .map_err(Error::not_capable)?;
-            checked.push(addr);
-          }
-          RemoteCandidate::Mdns => {
-            if !self.core.borrow_mut().resolves_mdns() {
-              mdns = false;
-              continue;
-            }
+          RemoteCandidate::Active => {
             unchecked = true;
+            Keep::Always
           }
+          RemoteCandidate::Udp(addr) => Keep::Allowed(Reach::connect(
+            ReachKind::RemoteCandidate,
+            Proto::Udp,
+            addr,
+          )),
+          RemoteCandidate::Tcp(addr) => Keep::Allowed(Reach::connect(
+            ReachKind::RemoteCandidate,
+            Proto::Tcp,
+            addr,
+          )),
+          RemoteCandidate::Mdns => Keep::Mdns,
+        };
+        lines.push((line.to_string(), keep));
+        continue;
+      }
+      lines.push((line.to_string(), Keep::Always));
+    }
+    let kind = kind.to_string();
+    let peer = self.clone();
+    Ok(self.submit_op(Box::pin(async move {
+      // Each candidate's address in order; the first refusal fails the call.
+      let mut checked = Vec::new();
+      for (_, keep) in &lines {
+        if let Keep::Allowed(reach) = keep {
+          peer
+            .gate
+            .verdict(reach.clone())
+            .await
+            .map_err(Error::not_capable)?;
+          checked.extend(reach.socket_addr());
         }
       }
-      kept.push_str(line);
-    }
-    let end_of_candidates =
-      kept.lines().any(|l| l.trim_end() == "a=end-of-candidates");
-    let desc = Self::description(kind, kept)?;
-    self.guarded(|core| {
-      let ufrag_before = core.remote_ufrag();
-      let applied = core.pc.set_remote_description(Instant::now(), desc);
-      core.sync_removed_transceivers();
-      applied.map_err(description_err)?;
-      core.remote_simulcast_lines = simulcast_lines;
-      // An ICE restart by the remote side: its candidates, and its
-      // end-of-candidates, start over.
-      if ufrag_before.is_some() && core.remote_ufrag() != ufrag_before {
-        core.remote_known = false;
-        core.remote_gathered = false;
-      }
-      if end_of_candidates {
-        core.remote_gathered = true;
-      }
-      for addr in checked {
-        core.mark_allowed(addr);
-      }
-      if unchecked {
-        core.remote_known = true;
-      }
+      // `.local` candidates, all kept or all skipped.
+      let mdns = if lines.iter().any(|(_, k)| matches!(k, Keep::Mdns)) {
+        let ready = peer.mdns_ready().await;
+        unchecked |= ready;
+        ready
+      } else {
+        false
+      };
+      let kept: String = lines
+        .iter()
+        .filter(|(_, k)| mdns || !matches!(k, Keep::Mdns))
+        .map(|(l, _)| l.as_str())
+        .collect();
+      let end_of_candidates =
+        kept.lines().any(|l| l.trim_end() == "a=end-of-candidates");
+      let desc = Self::description(&kind, kept)?;
+      peer.guarded(|core| {
+        let ufrag_before = core.remote_ufrag();
+        let applied = core.pc.set_remote_description(Instant::now(), desc);
+        core.sync_removed_transceivers();
+        applied.map_err(description_err)?;
+        core.remote_simulcast_lines = simulcast_lines;
+        // An ICE restart by the remote side: its candidates, and its
+        // end-of-candidates, start over.
+        if ufrag_before.is_some() && core.remote_ufrag() != ufrag_before {
+          core.remote_known = false;
+          core.remote_gathered = false;
+        }
+        if end_of_candidates {
+          core.remote_gathered = true;
+        }
+        for addr in checked {
+          core.mark_allowed(addr);
+        }
+        if unchecked {
+          core.remote_known = true;
+        }
+        Ok(())
+      })?;
+      peer.ensure_driver();
+      peer.poke();
       Ok(())
-    })?;
-    self.ensure_driver();
-    self.poke();
-    Ok(())
+    })))
   }
 
+  /// Two-phase, as [`Peer::set_remote_description`]: an `Err` is an
+  /// argument error (a closed connection, a malformed candidate); the
+  /// outcome (a refused address, the engine's error, or none) is the
+  /// `opdone` event for the id returned.
   pub fn add_ice_candidate(
     &self,
     candidate: String,
     sdp_mid: Option<String>,
     sdp_m_line_index: Option<u16>,
     username_fragment: Option<String>,
-  ) -> Result<(), Error> {
+  ) -> Result<u32, Error> {
+    self.check_open()?;
+    let Some(peer) = self.core.borrow().this.upgrade() else {
+      return Err(Error::new(
+        ErrorKind::InvalidState,
+        "RTCPeerConnection is closed".to_string(),
+      ));
+    };
+    let init = |candidate: String| RTCIceCandidateInit {
+      candidate,
+      sdp_mid: sdp_mid.clone(),
+      sdp_mline_index: sdp_m_line_index,
+      username_fragment: username_fragment.clone(),
+      url: None,
+      relay_protocol: None,
+    };
     if candidate.trim().is_empty() {
       // End-of-candidates: the engine checks the media section and the
       // usernameFragment and marks the remote description; then the
       // remote's current generation is complete.
-      self.guarded(|core| {
-        core
-          .pc
-          .add_remote_candidate(RTCIceCandidateInit {
-            candidate: String::new(),
-            sdp_mid,
-            sdp_mline_index: sdp_m_line_index,
-            username_fragment,
-            url: None,
-            relay_protocol: None,
-          })
-          .map_err(rtc_err)
-      })?;
-      self.core.borrow_mut().remote_gathered = true;
-      self.poke();
-      return Ok(());
+      let init = init(String::new());
+      let this = peer.clone();
+      return Ok(peer.submit_op(Box::pin(async move {
+        this.guarded(|core| {
+          core.pc.add_remote_candidate(init).map_err(rtc_err)?;
+          core.remote_gathered = true;
+          Ok(())
+        })?;
+        this.poke();
+        Ok(())
+      })));
     }
     let (tcp, mdns) = {
       let core = self.core.borrow();
       (core.ice_tcp(), core.mdns_mode != MdnsMode::Off)
     };
-    let addr = match classify_remote_candidate(&candidate, tcp, mdns)? {
-      RemoteCandidate::Ignore => return Ok(()),
-      RemoteCandidate::Active => None,
-      RemoteCandidate::Mdns => {
-        if !self.core.borrow_mut().resolves_mdns() {
-          return Ok(());
+    let class = classify_remote_candidate(&candidate, tcp, mdns)?;
+    let init = init(candidate);
+    let this = peer.clone();
+    Ok(peer.submit_op(Box::pin(async move {
+      let addr = match class {
+        RemoteCandidate::Ignore => return Ok(()),
+        RemoteCandidate::Active => None,
+        RemoteCandidate::Mdns => {
+          if !this.mdns_ready().await {
+            return Ok(());
+          }
+          None
         }
-        None
+        RemoteCandidate::Udp(addr) => Some((addr, Proto::Udp)),
+        RemoteCandidate::Tcp(addr) => Some((addr, Proto::Tcp)),
+      };
+      if let Some((addr, proto)) = addr {
+        this
+          .gate
+          .verdict(Reach::connect(ReachKind::RemoteCandidate, proto, addr))
+          .await
+          .map_err(Error::not_capable)?;
       }
-      RemoteCandidate::Udp(addr) => Some((addr, Proto::Udp)),
-      RemoteCandidate::Tcp(addr) => Some((addr, Proto::Tcp)),
-    };
-    if let Some((addr, proto)) = addr {
-      self
-        .guard
-        .check(&Reach::connect(ReachKind::RemoteCandidate, proto, addr))
-        .map_err(Error::not_capable)?;
-    }
-    self.guarded(|core| {
-      core
-        .pc
-        .add_remote_candidate(RTCIceCandidateInit {
-          candidate,
-          sdp_mid,
-          sdp_mline_index: sdp_m_line_index,
-          username_fragment,
-          url: None,
-          relay_protocol: None,
-        })
-        .map_err(rtc_err)?;
-      match addr {
-        Some((addr, _)) => core.mark_allowed(addr),
-        None => core.remote_known = true,
-      }
+      this.guarded(|core| {
+        core.pc.add_remote_candidate(init).map_err(rtc_err)?;
+        match addr {
+          Some((addr, _)) => core.mark_allowed(addr),
+          None => core.remote_known = true,
+        }
+        Ok(())
+      })?;
+      this.poke();
       Ok(())
-    })?;
-    self.poke();
-    Ok(())
+    })))
   }
 
   /// Returns the channel's engine handle and its SCTP stream id when it
@@ -3830,6 +4077,13 @@ impl Peer {
     if self.closed.replace(true) {
       return;
     }
+    // Operations still waiting (for the gate, or for the one before them)
+    // fail as the closed connection's.
+    let mut unfinished: Vec<u32> = self.current_op.take().into_iter().collect();
+    let dropped: Vec<_> = self.ops.borrow_mut().drain(..).collect();
+    unfinished.extend(dropped.iter().map(|(id, _)| *id));
+    drop(dropped);
+    self.gate.close();
     if graceful && let Ok(mut core) = self.core.try_borrow_mut() {
       let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
         let now = Instant::now();
@@ -3880,6 +4134,15 @@ impl Peer {
       }));
     }
     if let Ok(mut core) = self.core.try_borrow_mut() {
+      for op in unfinished {
+        core.events.push_back(JsEvent::OpDone {
+          op,
+          error: Some(Error::new(
+            ErrorKind::InvalidState,
+            "RTCPeerConnection is closed".to_string(),
+          )),
+        });
+      }
       core.servers.clear();
       core.endpoints.clear();
       core.tcp_links.clear();
@@ -3976,6 +4239,11 @@ impl Peer {
         self.start_gathering();
         return;
       }
+      // The first gathering hasn't bound yet: it gathers under the current
+      // policy and servers when it does.
+      if core.binds_pending {
+        return;
+      }
       core.gathering = GatherPhase::Running;
       core.failed = false;
       core.local_gathered = 0;
@@ -4017,40 +4285,72 @@ impl Peer {
   }
 
   fn start_gathering(self: &Rc<Self>) {
-    let specs = {
+    let (net, opts) = {
       let mut core = self.core.borrow_mut();
       if core.gathering != GatherPhase::NotStarted {
         return;
       }
       core.gathering = GatherPhase::Running;
+      core.binds_pending = true;
       core.events.push_back(JsEvent::IceGatheringState {
         state: "gathering".to_string(),
       });
+      (core.options.network.clone(), core.gather_options())
+    };
+    // Two-phase: the binds wait for the gate (ready at once with a gate
+    // that decides, which then gathers here, as before).
+    let finish = Box::pin(Self::finish_gathering(self.clone(), net, opts));
+    if let Err(pending) = crate::rt::poll_now(finish) {
+      crate::rt::spawn(pending.or_cancel(self.cancel.clone()));
+    }
+  }
 
+  /// [`Peer::start_gathering`] once the gate answered for the binds.
+  async fn finish_gathering(
+    self: Rc<Self>,
+    net: Option<Rc<Network>>,
+    opts: NetworkOptions,
+  ) {
+    let plan = match net.as_ref().filter(|n| n.is_shared()) {
+      Some(_) => None,
+      None => Some(
+        crate::net::bind_plan(
+          &opts,
+          &crate::gate_cache::Verdicts::Cache(self.gate.clone()),
+          Proto::Udp,
+        )
+        .await,
+      ),
+    };
+    if self.closed.get() {
+      return;
+    }
+    let specs = {
+      let mut core = self.core.borrow_mut();
+      core.binds_pending = false;
       // (socket, bound address, host candidate addresses, own reader)
       let mut planned: Vec<(Rc<EcnUdpSocket>, SocketAddr, Vec<IpAddr>, bool)> =
         Vec::new();
-      let net = core.options.network.clone();
-      let opts = core.gather_options();
-      match net.as_ref().filter(|n| n.is_shared()) {
-        Some(net) => {
+      match (net.as_ref().filter(|n| n.is_shared()), plan) {
+        (Some(net), _) => {
           for e in &net.shared {
             planned.push((e.socket.clone(), e.bound, e.hosts.clone(), false));
           }
         }
-        None => match crate::net::bind_plan(&opts, &*self.guard, Proto::Udp) {
+        (None, None) => {}
+        (None, Some(plan)) => match plan {
           Ok((plan, notes)) => {
             for note in notes {
               core.report_error("", None, ERROR_CODE_UNREACHABLE, note);
             }
-            for (bind, hosts) in plan {
+            for (bind, hosts, token) in plan {
               let socket = match opts.port_range {
                 Some(range) => {
-                  crate::net::bind_in_range(&*core.io, bind, range)
+                  crate::net::bind_in_range(&*core.io, &token, bind, range)
                 }
                 None => {
                   let addr = SocketAddr::new(bind, 0);
-                  core.io.bind_udp(addr, UdpOpts::for_addr(addr))
+                  core.io.bind_udp(&token, addr, UdpOpts::for_addr(addr))
                 }
               };
               let socket = match socket {
@@ -4136,11 +4436,12 @@ fn published_hosts(hosts: &[IpAddr], gather_names: bool) -> Vec<IpAddr> {
 /// Dials a remote passive ICE-TCP candidate, from `bind` when given.
 async fn connect_tcp(
   io: &dyn NetIo,
+  token: &GateToken,
   bind: Option<IpAddr>,
   to: SocketAddr,
 ) -> std::io::Result<tokio::net::TcpStream> {
   let bind = bind.filter(|ip| ip.is_ipv4() == to.is_ipv4());
-  let stream = io.connect_tcp(bind, to, None).await?;
+  let stream = io.connect_tcp(token, bind, to, None).await?;
   let _ = stream.set_nodelay(true);
   Ok(stream)
 }
@@ -4328,13 +4629,14 @@ async fn write_stream<W: tokio::io::AsyncWrite + Unpin>(
 /// reader and writer; returns the writer's queue and the local address.
 async fn connect_stream(
   peer: &Rc<Peer>,
+  token: &GateToken,
   spec: &IceServerSpec,
   server: SocketAddr,
   index: usize,
 ) -> Result<(mpsc::UnboundedSender<Vec<u8>>, SocketAddr), String> {
   let io = peer.core.borrow().io.clone();
   let tcp = io
-    .connect_tcp(None, server, Some(&spec.host))
+    .connect_tcp(token, None, server, Some(&spec.host))
     .await
     .map_err(|e| format!("Could not connect to {}: {e}", spec.url))?;
   let _ = tcp.set_nodelay(true);
@@ -4391,15 +4693,33 @@ async fn add_server(peer: Rc<Peer>, spec: IceServerSpec) {
     drop(core);
     peer.poke();
   };
-  let io = peer.core.borrow().io.clone();
-  let resolved: Vec<SocketAddr> = match io.resolve(&spec.host, spec.port).await
+  let proto = match spec.transport {
+    ServerTransport::Udp => Proto::Udp,
+    ServerTransport::Tcp => Proto::Tcp,
+    ServerTransport::Tls => Proto::Tls,
+  };
+  // The URL's host before DNS (a front end may have asked already, before
+  // the constructor: then a cache hit, or the synchronous gate again).
+  let token = match peer
+    .gate
+    .verdict(Reach::ice_server(proto, &spec.host, spec.port))
+    .await
   {
-    Ok(addrs) => addrs,
-    Err(e) => {
-      finish(&peer, Some(format!("Could not resolve {}: {e}", spec.host)));
+    Ok(token) => token,
+    Err(message) => {
+      finish(&peer, Some(message));
       return;
     }
   };
+  let io = peer.core.borrow().io.clone();
+  let resolved: Vec<SocketAddr> =
+    match io.resolve(&token, &spec.host, spec.port).await {
+      Ok(addrs) => addrs,
+      Err(e) => {
+        finish(&peer, Some(format!("Could not resolve {}: {e}", spec.host)));
+        return;
+      }
+    };
   // A family the connection has a socket for (UDP), or any (TCP/TLS).
   let server = {
     let core = peer.core.borrow();
@@ -4422,19 +4742,19 @@ async fn add_server(peer: Rc<Peer>, spec: IceServerSpec) {
     );
     return;
   };
-  // The URL's host was checked by the constructor; the address it resolved
-  // to must not be denied either.
-  let proto = match spec.transport {
-    ServerTransport::Udp => Proto::Udp,
-    ServerTransport::Tcp => Proto::Tcp,
-    ServerTransport::Tls => Proto::Tls,
-  };
+  // The address it resolved to must not be denied either.
   let reach = Reach {
     resolved_from: Some(spec.host.clone()),
     ..Reach::connect(ReachKind::IceServerResolved, proto, server)
   };
-  if let Err(message) = peer.guard.check(&reach) {
-    finish(&peer, Some(message));
+  let token = match peer.gate.verdict(reach).await {
+    Ok(token) => token,
+    Err(message) => {
+      finish(&peer, Some(message));
+      return;
+    }
+  };
+  if peer.closed.get() {
     return;
   }
   let shared = peer
@@ -4481,7 +4801,7 @@ async fn add_server(peer: Rc<Peer>, spec: IceServerSpec) {
         finish(&peer, None);
         return;
       }
-      match connect_stream(&peer, &spec, server, index).await {
+      match connect_stream(&peer, &token, &spec, server, index).await {
         Ok((tx, local)) => (ServerLink::Stream(tx), local),
         Err(text) => {
           finish(&peer, Some(text));
@@ -4564,7 +4884,7 @@ async fn run_driver(peer: Rc<Peer>, mut rx: mpsc::Receiver<Datagram>) {
     }
     let pumped = std::panic::catch_unwind(AssertUnwindSafe(|| {
       let mut core = peer.core.borrow_mut();
-      core.pump(&*peer.guard);
+      core.pump();
       (!core.events.is_empty(), core.next_deadline())
     }));
     let Ok((has_events, deadline)) = pumped else {

@@ -88,5 +88,17 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// `{"kind": <ErrorKind::name>, "message": ...}` (the `error` of an
+/// `opdone` event).
+impl serde::Serialize for Error {
+  fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeStruct;
+    let mut st = s.serialize_struct("Error", 2)?;
+    st.serialize_field("kind", self.kind.name())?;
+    st.serialize_field("message", &self.message)?;
+    st.end()
+  }
+}
+
 /// `Result` with this crate's [`Error`].
 pub type Result<T, E = Error> = std::result::Result<T, E>;

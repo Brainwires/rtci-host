@@ -17,9 +17,14 @@
 //!
 //! - [`NetGate`], the permission gate: every address the engine sends to,
 //!   every IP it binds on and the machine's interface list are asked of it
-//!   first. There is no allowing default ([`DenyAllGate`] refuses all).
+//!   first. There is no allowing default ([`DenyAllGate`] refuses all). A
+//!   gate may answer later ([`AskGate`]): the engine holds back whatever
+//!   needed the answer, and [`Peer::set_remote_description`] /
+//!   [`Peer::add_ice_candidate`] finish through an `opdone` event
+//!   ([`JsEvent::OpDone`]).
 //! - [`NetIo`], the socket factory: the only place sockets are created and
-//!   names resolved. [`PlainNetIo`] uses the operating system's.
+//!   names resolved, each call carrying the [`GateToken`] of the allow it
+//!   needs. [`PlainNetIo`] uses the operating system's.
 //!
 //! # Threading
 //!
@@ -28,12 +33,14 @@
 //! (as Deno does), or inside a [`tokio::task::LocalSet`].
 
 mod args;
+mod ask_gate;
 mod certificate;
 mod ecn;
 mod encoded_frames;
 mod error;
 mod fake_media;
 mod gate;
+mod gate_cache;
 // wpt100:hdrext
 mod header_extensions;
 // wpt100:ice
@@ -48,6 +55,9 @@ mod peer_media;
 mod rt;
 
 pub use args::*;
+pub use ask_gate::AskGate;
+pub use ask_gate::GateRequest;
+pub use ask_gate::NO_GATE_REGISTERED;
 pub use certificate::CertificateStore;
 pub use certificate::certificate_fingerprints;
 pub use certificate::certificate_from_pem;
@@ -57,8 +67,10 @@ pub use certificate::generate_certificate;
 pub use error::Error;
 pub use error::ErrorKind;
 pub use error::Result;
+pub use gate::DEFAULT_ASK_TIMEOUT;
 pub use gate::DenyAllGate;
 pub use gate::Direction;
+pub use gate::GateToken;
 pub use gate::Host;
 pub use gate::LocalBoxFuture;
 pub use gate::NetGate;
