@@ -435,6 +435,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "dodo-bindgen"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d49449d6c07711825d8c2c08f903f1c0870eb9f9e0f6d57b5559f51dd1182992"
+dependencies = [
+ "dodo-bindgen-macros",
+ "dodo-bindgen-rust-ir",
+]
+
+[[package]]
+name = "dodo-bindgen-macros"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e57ff501e2091089d9160efe75bb52f8d830f64c68b3be6e4f8853591667f2ec"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "dodo-bindgen-rust-ir"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb2d855ace4d344dd3cc2fac744d6b4cc88a4223a1191218c9f593622d9ba410"
+
+[[package]]
 name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1349,6 +1376,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "rtci-ffi"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "dodo-bindgen",
+ "log",
+ "rtci",
+ "rtci-host",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "webpki-roots",
+]
+
+[[package]]
 name = "rtci-host"
 version = "0.1.0"
 dependencies = [
@@ -2094,6 +2137,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
+dependencies = [
+ "rustls-pki-types",
 ]
 
 [[package]]

@@ -1,0 +1,27 @@
+[package]
+name = "rtci-ffi"
+version = "0.1.0"
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "rtci-host as a dynamic library for JavaScript runtimes that load WebRTC through FFI (dodo-bindgen)"
+publish = false
+
+[lib]
+# `cdylib` is the shipped library; `rlib` lets the unit tests link it.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+bytes.workspace = true
+# Pinned: the generated TypeScript and the C symbols follow this exact
+# version's conventions.
+dodo-bindgen = "=2.0.0"
+log.workspace = true
+rtci.workspace = true
+rtci-host = { version = "0.1.0", path = "../rtci-host" }
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+webpki-roots.workspace = true
