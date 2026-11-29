@@ -211,7 +211,7 @@ impl PacerRefusals {
     )
   }
 
-  fn add(&self, bytes: usize) {
+  pub(crate) fn add(&self, bytes: usize) {
     self.packets.fetch_add(1, Ordering::Relaxed);
     self.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
   }

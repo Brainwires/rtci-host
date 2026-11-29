@@ -48,9 +48,94 @@ while let Some(events) = peer.next_events().await {
 }
 ```
 
-In this release the engine asks the gate synchronously only (`decide`; a
-`None` answer is a refusal). `ask` / `ask_interfaces` are the asynchronous
-path a later release awaits.
+## Writing a gate
+
+The engine asks `decide(&reach)` first (and `interfaces()` for the interface
+list). A `Reach` says why (`kind`: `IceServer`, `IceServerResolved`,
+`RemoteCandidate`, `SendTo`, `TcpDial`, `Bind`, `Mdns`), the direction
+(`Connect` or `Listen`), the transport, the host (a name before DNS, else an
+IP), the port (none for a bind: any port) and, for `IceServerResolved`, the
+name it was resolved from.
+
+- **A synchronous gate** (a runtime's permission set) always returns
+  `Some(verdict)` from `decide` / `interfaces`. It is asked every time the
+  engine needs the answer, and nothing waits: `set_remote_description` and
+  `add_ice_candidate` finish before they return.
+- **An asynchronous gate** returns `None` when it doesn't know yet. The
+  engine then calls `ask(reach)` (or `ask_interfaces()`) once per question
+  per connection and waits for the future, holding back whatever needed the
+  answer:
+  - no socket is bound, no name resolved and no datagram sent before an
+    `Allow`. Every `NetIo` call that creates a socket or resolves a name takes
+    a `GateToken`, which only the engine mints from an allow for that
+    `Reach`, so a `NetIo` can check `token.reach()` against its arguments;
+  - a datagram to an address still being asked is dropped (counted as
+    discarded on send). ICE and DTLS retransmit, and the answer wakes the
+    driver;
+  - binds (gathering, `IceTransport::gather`, `Network::create`), ICE servers
+    (asked before DNS, then for the resolved address) and remote candidates
+    wait.
+
+  The connection remembers each asked answer for its life, keyed by the
+  `Reach` without its `kind`, and dedupes the questions in flight. An answer
+  that doesn't come within `ask_timeout()` (10 s by default), a gate that
+  panics, and a future that ends without an answer all count as refusals.
+  Deny is the default throughout.
+
+### `AskGate`: questions as events, answers by ticket
+
+`AskGate` is a ready-made asynchronous gate. Until `attach()` it refuses
+everything (`"no permission gate registered"`). Once attached, each question
+queues a `GateRequest` and runs the `set_notify` callback. The front end
+takes the requests with `take_requests()` and answers each one with
+`answer(ticket, verdict)`. Answers are remembered and reused by any connection
+on the same gate. `detach()`, or dropping the gate, refuses whatever is
+pending. A request the engine stopped waiting for (it timed out, or its
+connection closed) leaves the queue, and a late `answer` returns `false`.
+
+A request serializes as the `gaterequest` event:
+
+```json
+{"type":"gaterequest","ticket":7,"kind":"remoteCandidate","dir":"connect",
+ "proto":"udp","host":"192.0.2.1","port":5000,"resolvedFrom":null}
+```
+
+`kind` is `"interfaces"` for the interface list; its `dir`, `proto`, `host`,
+`port` and `resolvedFrom` are then `null`. An IPv6 `host` has no brackets.
+
+```rust,ignore
+let gate = rtci_host::AskGate::new();
+gate.set_notify(|| wake_my_event_loop());
+gate.attach();
+let peer = Peer::new(PeerOptions::default(), Rc::new(gate.clone()), Rc::new(PlainNetIo))?;
+// later, on the engine's thread:
+for request in gate.take_requests() {
+  let verdict = if allowed(&request) { Verdict::Allow } else { Verdict::Deny("denied".into()) };
+  gate.answer(request.ticket, verdict);
+}
+```
+
+### Two-phase operations: `opdone`
+
+`Peer::set_remote_description` and `Peer::add_ice_candidate` return an
+operation id. Their `Err` is only an argument error: a closed connection, an
+oversized description, an invalid type or a malformed candidate. The outcome
+is the `opdone` event with that id, queued in order after the gate has
+answered:
+
+```json
+{"type":"opdone","op":3}
+{"type":"opdone","op":4,"error":{"kind":"NotCapable","message":"..."}}
+```
+
+`error.kind` is an `ErrorKind::name()`: `NotCapable` for a refused candidate,
+the engine's error otherwise, and `InvalidStateError` for an operation still
+waiting when the connection closed. With a synchronous gate the `opdone` is
+queued before the call returns, so a front end has one code path for both
+kinds of gate. Operations finish in the order they were made.
+
+`Network::new` asks synchronously only (`None` is a refusal). With an
+asynchronous gate, use `Network::create(..).await`.
 
 ## Threading
 

@@ -50,3 +50,17 @@ pub(crate) trait OrCancel: Future + Sized {
 }
 
 impl<F: Future> OrCancel for F {}
+
+/// Polls `future` once, here, with a waker that does nothing: its output if
+/// it is ready (a two-phase operation whose gate decided everything), else
+/// the future back, for the caller to spawn or queue (its next poll, with a
+/// real waker, registers that one).
+pub(crate) fn poll_now<'a, T>(
+  mut future: crate::gate::LocalBoxFuture<'a, T>,
+) -> Result<T, crate::gate::LocalBoxFuture<'a, T>> {
+  let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+  match future.as_mut().poll(&mut cx) {
+    std::task::Poll::Ready(value) => Ok(value),
+    std::task::Poll::Pending => Err(future),
+  }
+}

@@ -60,11 +60,13 @@ use tokio::net::UdpSocket;
 use crate::ecn::EcnUdpSocket;
 use crate::error::Error;
 use crate::error::ErrorKind;
-use crate::gate::GateExt;
+use crate::gate::GateToken;
 use crate::gate::NetGate;
 use crate::gate::Proto;
 use crate::gate::Reach;
 use crate::gate::ReachKind;
+use crate::gate_cache::GateCache;
+use crate::gate_cache::Verdicts;
 use crate::net_io::NetIo;
 use crate::net_io::UdpOpts;
 use crate::peer::Datagram;
@@ -325,18 +327,56 @@ pub(crate) fn stun_info(
 impl Network {
   /// Binds a `port` network's sockets now (through `io`), so a taken port
   /// or a refused permission is `createNetwork`'s error.
+  ///
+  /// Asks `guard` synchronously only ([`NetGate::decide`] /
+  /// [`NetGate::interfaces`]; `None` is a refusal). With a gate that may
+  /// answer later, use [`Network::create`].
   pub fn new(
     options: NetworkOptions,
     guard: &dyn NetGate,
     io: &dyn NetIo,
   ) -> Result<Rc<Self>, Error> {
+    let verdicts = Verdicts::Sync(guard);
+    match crate::rt::poll_now(Box::pin(Self::build(options, &verdicts, io))) {
+      Ok(result) => result,
+      // `Verdicts::Sync` and the binds never wait.
+      Err(_) => Err(Error::new(
+        ErrorKind::Internal,
+        "the network could not be created synchronously".to_string(),
+      )),
+    }
+  }
+
+  /// [`Network::new`] with a gate that may answer later: the binds wait for
+  /// its answers (an unanswered question is refused after
+  /// [`NetGate::ask_timeout`]). Ready at once with a gate that decides.
+  pub async fn create(
+    options: NetworkOptions,
+    guard: Rc<dyn NetGate>,
+    io: Rc<dyn NetIo>,
+  ) -> Result<Rc<Self>, Error> {
+    let cache = GateCache::new(guard);
+    let verdicts = Verdicts::Cache(cache.clone());
+    let result = Self::build(options, &verdicts, &*io).await;
+    cache.close();
+    result
+  }
+
+  async fn build(
+    options: NetworkOptions,
+    guard: &Verdicts<'_>,
+    io: &dyn NetIo,
+  ) -> Result<Rc<Self>, Error> {
     let cancel = Cancel::new();
     let mut shared = Vec::new();
     if let Some(port) = options.port {
-      for (bind, hosts) in bind_plan(&options, guard, Proto::Udp)?.0 {
+      for (bind, hosts, token) in
+        bind_plan(&options, guard, Proto::Udp).await?.0
+      {
         let addr = SocketAddr::new(bind, port);
-        let socket =
-          io.bind_udp(addr, UdpOpts::for_addr(addr)).map_err(|e| {
+        let socket = io
+          .bind_udp(&token, addr, UdpOpts::for_addr(addr))
+          .map_err(|e| {
             Error::new(
               ErrorKind::Operation,
               format!(
@@ -355,9 +395,11 @@ impl Network {
     }
     let mut listeners = Vec::new();
     if let Some(port) = options.tcp_port {
-      for (bind, hosts) in bind_plan(&options, guard, Proto::Tcp)?.0 {
+      for (bind, hosts, token) in
+        bind_plan(&options, guard, Proto::Tcp).await?.0
+      {
         let addr = SocketAddr::new(bind, port);
-        let listener = io.bind_tcp(addr).map_err(|e| {
+        let listener = io.bind_tcp(&token, addr).map_err(|e| {
           Error::new(
             ErrorKind::Operation,
             format!("Could not listen on TCP {addr}: {e}"),
@@ -618,119 +660,141 @@ async fn first_frame(
 }
 
 /// The addresses a connection (or a shared port) binds, each with the host
-/// candidate addresses it stands for; and why some were left out (reported
-/// as `icecandidateerror`s).
-pub type BindPlan = (Vec<(IpAddr, Vec<IpAddr>)>, Vec<String>);
+/// candidate addresses it stands for and the gate's token for the bind; and
+/// why some were left out (reported as `icecandidateerror`s).
+pub type BindPlan = (Vec<(IpAddr, Vec<IpAddr>, GateToken)>, Vec<String>);
 
 /// What to bind, from the network's options (or the defaults, without one):
 /// the wildcard with every interface address as a host candidate when
 /// interfaces may be listed and the wildcard listened on, else
-/// `127.0.0.1`; `DENO_WEBRTC_LOOPBACK_ONLY=1` always `127.0.0.1`.
-pub fn bind_plan(
+/// `127.0.0.1`; `DENO_WEBRTC_LOOPBACK_ONLY=1` always `127.0.0.1`. Waits
+/// for the gate's answers (each question in turn, as the synchronous
+/// checks went).
+pub(crate) async fn bind_plan(
   options: &NetworkOptions,
-  guard: &dyn NetGate,
+  guard: &Verdicts<'_>,
   proto: Proto,
 ) -> Result<BindPlan, Error> {
-  let listen =
-    |ip: IpAddr| guard.check(&Reach::bind(ReachKind::Bind, proto, ip));
+  let listen = async |ip: IpAddr| {
+    guard.reach(Reach::bind(ReachKind::Bind, proto, ip)).await
+  };
   let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
   let mut notes = Vec::new();
-  let mut plan: Vec<(IpAddr, Vec<IpAddr>)> = Vec::new();
+  // (bind, hosts, the token when the bind was checked already)
+  let mut plan: Vec<(IpAddr, Vec<IpAddr>, Option<GateToken>)> = Vec::new();
   if crate::peer::loopback_only() {
-    plan.push((loopback, vec![loopback]));
-    return Ok((plan, notes));
-  }
-  let interfaces = |notes: &mut Vec<String>| -> Option<Vec<IpAddr>> {
-    match guard.check_interfaces() {
-      Ok(()) => Some(crate::peer::interface_addresses(
-        options.interfaces.as_deref(),
-      )),
-      Err(message) => {
-        notes.push(format!(
-          "Only loopback host candidates were gathered: {message}"
-        ));
-        None
+    // Checked below, as the fallback's loopback bind is.
+    plan.push((loopback, vec![loopback], None));
+  } else {
+    let mut ifaces: Option<Option<Vec<IpAddr>>> = None;
+    match options.bind_addresses.clone() {
+      Some(binds) => {
+        for bind in binds {
+          let token = match listen(bind).await {
+            Ok(token) => token,
+            Err(message) => {
+              if options.port.is_some() {
+                return Err(Error::new(ErrorKind::NotCapable, message));
+              }
+              notes.push(message);
+              continue;
+            }
+          };
+          let hosts = if bind.is_unspecified() {
+            if ifaces.is_none() {
+              ifaces = Some(interfaces(options, guard, &mut notes).await);
+            }
+            let list = ifaces.clone().flatten();
+            let mut hosts: Vec<IpAddr> = list
+              .unwrap_or_default()
+              .into_iter()
+              .filter(|ip| ip.is_ipv4() == bind.is_ipv4())
+              .collect();
+            if bind.is_ipv4() && options.include_loopback {
+              hosts.insert(0, loopback);
+            }
+            hosts
+          } else {
+            vec![bind]
+          };
+          plan.push((bind, hosts, Some(token)));
+        }
       }
+      None => match interfaces(options, guard, &mut notes).await {
+        Some(ifaces) => {
+          let mut v4: Vec<IpAddr> =
+            ifaces.iter().copied().filter(IpAddr::is_ipv4).collect();
+          if options.include_loopback {
+            v4.insert(0, loopback);
+          }
+          let v6: Vec<IpAddr> =
+            ifaces.iter().copied().filter(IpAddr::is_ipv6).collect();
+          let any4 = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+          match listen(any4).await {
+            Ok(token) => plan.push((any4, v4, Some(token))),
+            Err(message) => {
+              notes.push(format!(
+                "Only loopback host candidates were gathered: {message}"
+              ));
+              plan.push((loopback, vec![loopback], None));
+            }
+          }
+          let any6 = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+          if !v6.is_empty()
+            && let Ok(token) = listen(any6).await
+          {
+            plan.push((any6, v6, Some(token)));
+          }
+        }
+        None => plan.push((loopback, vec![loopback], None)),
+      },
     }
-  };
-  let binds = options.bind_addresses.clone();
-  match binds {
-    Some(binds) => {
-      let mut ifaces: Option<Option<Vec<IpAddr>>> = None;
-      for bind in binds {
-        if let Err(message) = listen(bind) {
+  }
+  // The loopback bind of the fallback needs its own listen grant.
+  let mut checked = Vec::new();
+  for (bind, hosts, token) in plan {
+    let token = match token {
+      Some(token) if bind.is_unspecified() => token,
+      _ => match listen(bind).await {
+        Ok(token) => token,
+        Err(message) => {
           if options.port.is_some() {
             return Err(Error::new(ErrorKind::NotCapable, message));
           }
           notes.push(message);
           continue;
         }
-        let hosts = if bind.is_unspecified() {
-          let list =
-            ifaces.get_or_insert_with(|| interfaces(&mut notes)).clone();
-          let mut hosts: Vec<IpAddr> = list
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|ip| ip.is_ipv4() == bind.is_ipv4())
-            .collect();
-          if bind.is_ipv4() && options.include_loopback {
-            hosts.insert(0, loopback);
-          }
-          hosts
-        } else {
-          vec![bind]
-        };
-        plan.push((bind, hosts));
-      }
-    }
-    None => match interfaces(&mut notes) {
-      Some(ifaces) => {
-        let mut v4: Vec<IpAddr> =
-          ifaces.iter().copied().filter(IpAddr::is_ipv4).collect();
-        if options.include_loopback {
-          v4.insert(0, loopback);
-        }
-        let v6: Vec<IpAddr> =
-          ifaces.iter().copied().filter(IpAddr::is_ipv6).collect();
-        let any4 = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
-        match listen(any4) {
-          Ok(()) => plan.push((any4, v4)),
-          Err(message) => {
-            notes.push(format!(
-              "Only loopback host candidates were gathered: {message}"
-            ));
-            plan.push((loopback, vec![loopback]));
-          }
-        }
-        let any6 = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
-        if !v6.is_empty() && listen(any6).is_ok() {
-          plan.push((any6, v6));
-        }
-      }
-      None => plan.push((loopback, vec![loopback])),
-    },
-  }
-  // The loopback bind of the fallback needs its own listen grant.
-  let mut checked = Vec::new();
-  for (bind, hosts) in plan {
-    if !bind.is_unspecified()
-      && let Err(message) = listen(bind)
-    {
-      if options.port.is_some() {
-        return Err(Error::new(ErrorKind::NotCapable, message));
-      }
-      notes.push(message);
-      continue;
-    }
-    checked.push((bind, hosts));
+      },
+    };
+    checked.push((bind, hosts, token));
   }
   Ok((checked, notes))
+}
+
+/// The interface addresses, when the gate allows listing them (else a note).
+async fn interfaces(
+  options: &NetworkOptions,
+  guard: &Verdicts<'_>,
+  notes: &mut Vec<String>,
+) -> Option<Vec<IpAddr>> {
+  match guard.interfaces().await {
+    Ok(()) => Some(crate::peer::interface_addresses(
+      options.interfaces.as_deref(),
+    )),
+    Err(message) => {
+      notes.push(format!(
+        "Only loopback host candidates were gathered: {message}"
+      ));
+      None
+    }
+  }
 }
 
 /// Binds a UDP socket on `ip` with a port from `range` (tried from a random
 /// start, so concurrent connections spread over it).
 pub fn bind_in_range(
   io: &dyn NetIo,
+  token: &GateToken,
   ip: IpAddr,
   range: (u16, u16),
 ) -> std::io::Result<UdpSocket> {
@@ -743,7 +807,7 @@ pub fn bind_in_range(
   for i in 0..span {
     let port = min + ((start + i) % span) as u16;
     let addr = SocketAddr::new(ip, port);
-    match io.bind_udp(addr, UdpOpts::for_addr(addr)) {
+    match io.bind_udp(token, addr, UdpOpts::for_addr(addr)) {
       Ok(socket) => return Ok(socket),
       Err(e) => last = Some(e),
     }

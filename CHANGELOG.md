@@ -20,9 +20,7 @@ First release, tested with `rtci` 0.2.
   dependency.
 - `NetGate`, the net permission gate (replacing the fork's `NetGuard`):
   `Reach` / `ReachKind` / `Host` / `Proto` / `Direction` describe each
-  question, `Verdict` answers it, `DenyAllGate` refuses everything. The
-  engine asks synchronously (`decide`; `None` is a refusal); `ask` /
-  `ask_interfaces` are reserved for asynchronous gates.
+  question, `Verdict` answers it, `DenyAllGate` refuses everything.
 - `NetIo`, the socket factory (UDP, mDNS, TCP listen and connect, DNS, route
   probes), with `PlainNetIo` on the operating system's sockets and the
   `mdns_socket` helper for routed implementations.
@@ -41,3 +39,53 @@ First release, tested with `rtci` 0.2.
   `engine_log_level`, `is_engine_log_target`.
 - `Peer` methods for every media call the front ends make
   (`add_transceiver`, `write_frame`, `set_receiver_read_rtp`, ...).
+- The asynchronous permission gate. When `NetGate::decide` (or
+  `interfaces`) returns `None`, the engine calls `ask` once per question per
+  connection and waits for it. Until the answer is an allow, no socket is
+  bound, no name resolved and no datagram sent. Sends to an address still
+  being asked are dropped and counted in `packetsDiscardedOnSend`; binds, ICE
+  servers and remote candidates wait. Answers are cached per connection,
+  keyed by the `Reach` without its kind, and questions in flight are deduped.
+  A timeout (`NetGate::ask_timeout`, default `DEFAULT_ASK_TIMEOUT`, 10 s), a
+  panicking gate and a dropped request are refusals. A gate that always
+  decides synchronously behaves as before.
+- `AskGate`: an asynchronous gate whose questions queue as `GateRequest`s
+  (the `gaterequest` event:
+  `{"type":"gaterequest","ticket","kind","dir","proto","host","port","resolvedFrom"}`)
+  and are answered by ticket (`AskGate::answer`). It refuses everything until
+  `attach()` (`NO_GATE_REGISTERED`) and remembers answers for every
+  connection on it.
+- `GateToken`, which the engine mints from an allow. Every `NetIo` call that
+  creates a socket or resolves a name takes one.
+- `JsEvent::OpDone` (the `opdone` event, `{"type":"opdone","op","error"?}`)
+  and `Serialize` for `Error` (`{"kind": ErrorKind::name(), "message"}`).
+- `Network::create`: `Network::new` for a gate that answers later.
+- ICE-TCP active dials are asked as `ReachKind::TcpDial`.
+- The engine asks `ReachKind::IceServer` for each ICE server URL before
+  resolving it, so a front end no longer has to (`check_ice_servers` stays,
+  for front ends that want a refusal to fail the constructor).
+- `Proto::as_str`, `Direction::as_str`, `ReachKind::as_str`.
+
+#### Changed (breaking for code written against the first extraction)
+
+- `Peer::set_remote_description` and `Peer::add_ice_candidate` return
+  `Result<u32>`, an operation id, in place of `Result<()>`. They are
+  two-phase: `Err` is only an argument error (a closed connection, an
+  oversized description, an invalid type, a malformed candidate). The
+  outcome, including a refused candidate (`NotCapable`) and the engine's own
+  errors, is the `opdone` event for that id. With a synchronous gate it is
+  queued before the call returns.
+- `NetIo` methods take a `&GateToken` first: `bind_udp(token, addr, opts)`,
+  `bind_mdns(token, hosts)`, `bind_tcp(token, addr)`,
+  `connect_tcp(token, bind, to, host)`, `resolve(token, host, port)`.
+  `route_probe` is unchanged.
+- `IceTransport::gather` gathers once the gate has answered for the binds
+  (at once with a synchronous gate). Its candidates still arrive as events.
+- With an asynchronous gate that hasn't answered at construction, a
+  connection resolves `.local` candidates once the gate allows mDNS, but
+  does not publish its own host candidates under mDNS names (it reports why
+  in an `icecandidateerror`).
+- `DENO_WEBRTC_LOOPBACK_ONLY=1` asks for the `127.0.0.1` bind like any other
+  bind (it used to skip the gate).
+- `JsEvent` has a new variant (`OpDone`), so an exhaustive `match` on it needs
+  an arm.

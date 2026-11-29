@@ -6,7 +6,10 @@
 //! sandbox broker, for one).
 //!
 //! The engine asks its [`NetGate`](crate::NetGate) before it calls any of
-//! these, except [`NetIo::route_probe`], which sends nothing.
+//! these, and each call that creates a socket or resolves a name carries the
+//! [`GateToken`] the allow minted (its [`GateToken::reach`] is the question
+//! the gate allowed). [`NetIo::route_probe`] takes none: it sends nothing,
+//! and the engine probes only addresses ICE or the gate vouched for.
 
 use std::io;
 use std::net::IpAddr;
@@ -18,6 +21,7 @@ use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 use tokio::net::UdpSocket;
 
+use crate::gate::GateToken;
 use crate::gate::LocalBoxFuture;
 
 /// How [`NetIo::bind_udp`] binds.
@@ -41,32 +45,55 @@ impl UdpOpts {
 
 /// The socket factory.
 pub trait NetIo {
-  /// A non-blocking UDP socket bound on `addr` (port 0: any).
-  fn bind_udp(&self, addr: SocketAddr, opts: UdpOpts) -> io::Result<UdpSocket>;
+  /// A non-blocking UDP socket bound on `addr` (port 0: any). `token`
+  /// allowed a [`ReachKind::Bind`](crate::ReachKind::Bind) on `addr`'s IP.
+  fn bind_udp(
+    &self,
+    token: &GateToken,
+    addr: SocketAddr,
+    opts: UdpOpts,
+  ) -> io::Result<UdpSocket>;
 
   /// The mDNS socket: `0.0.0.0:5353` with address (and port) reuse, so it
   /// shares the port with the host's own responder, in the mDNS group on
   /// each IPv4 address of `hosts` (or the default interface). See
-  /// [`mdns_socket`].
-  fn bind_mdns(&self, hosts: &[IpAddr]) -> io::Result<UdpSocket>;
+  /// [`mdns_socket`]. `token` allowed the
+  /// [`ReachKind::Mdns`](crate::ReachKind::Mdns) bind on `0.0.0.0`.
+  fn bind_mdns(
+    &self,
+    token: &GateToken,
+    hosts: &[IpAddr],
+  ) -> io::Result<UdpSocket>;
 
-  /// A TCP listener on `addr` (an IPv6 one IPv6-only).
-  fn bind_tcp(&self, addr: SocketAddr) -> io::Result<TcpListener>;
+  /// A TCP listener on `addr` (an IPv6 one IPv6-only). `token` allowed a
+  /// [`ReachKind::Bind`](crate::ReachKind::Bind) on `addr`'s IP.
+  fn bind_tcp(
+    &self,
+    token: &GateToken,
+    addr: SocketAddr,
+  ) -> io::Result<TcpListener>;
 
   /// A TCP connection to `to`, from `bind` (port 0) when given (the engine
   /// passes only a `bind` of `to`'s family). `host` is the name `to` was
-  /// resolved from, when there is one (a TURN server's).
+  /// resolved from, when there is one (a TURN server's). `token` allowed
+  /// `to`: a [`ReachKind::TcpDial`](crate::ReachKind::TcpDial) (ICE-TCP) or
+  /// a [`ReachKind::IceServerResolved`](crate::ReachKind::IceServerResolved)
+  /// (a TURN server over TCP / TLS).
   fn connect_tcp<'a>(
     &'a self,
+    token: &'a GateToken,
     bind: Option<IpAddr>,
     to: SocketAddr,
     host: Option<&'a str>,
   ) -> LocalBoxFuture<'a, io::Result<TcpStream>>;
 
   /// Resolves `host` (an ICE server URL's host: a name, an IP literal, or a
-  /// bracketed IPv6 literal) and `port`.
+  /// bracketed IPv6 literal) and `port`. `token` allowed the
+  /// [`ReachKind::IceServer`](crate::ReachKind::IceServer) question for
+  /// `host` and `port`.
   fn resolve<'a>(
     &'a self,
+    token: &'a GateToken,
     host: &'a str,
     port: u16,
   ) -> LocalBoxFuture<'a, io::Result<Vec<SocketAddr>>>;
@@ -81,7 +108,12 @@ pub trait NetIo {
 pub struct PlainNetIo;
 
 impl NetIo for PlainNetIo {
-  fn bind_udp(&self, addr: SocketAddr, opts: UdpOpts) -> io::Result<UdpSocket> {
+  fn bind_udp(
+    &self,
+    _token: &GateToken,
+    addr: SocketAddr,
+    opts: UdpOpts,
+  ) -> io::Result<UdpSocket> {
     let domain = if addr.is_ipv4() {
       socket2::Domain::IPV4
     } else {
@@ -100,7 +132,11 @@ impl NetIo for PlainNetIo {
     UdpSocket::from_std(socket.into())
   }
 
-  fn bind_mdns(&self, hosts: &[IpAddr]) -> io::Result<UdpSocket> {
+  fn bind_mdns(
+    &self,
+    _token: &GateToken,
+    hosts: &[IpAddr],
+  ) -> io::Result<UdpSocket> {
     let socket = socket2::Socket::new(
       socket2::Domain::IPV4,
       socket2::Type::DGRAM,
@@ -109,7 +145,11 @@ impl NetIo for PlainNetIo {
     mdns_socket(socket, false, hosts)
   }
 
-  fn bind_tcp(&self, addr: SocketAddr) -> io::Result<TcpListener> {
+  fn bind_tcp(
+    &self,
+    _token: &GateToken,
+    addr: SocketAddr,
+  ) -> io::Result<TcpListener> {
     let domain = if addr.is_ipv4() {
       socket2::Domain::IPV4
     } else {
@@ -133,6 +173,7 @@ impl NetIo for PlainNetIo {
 
   fn connect_tcp<'a>(
     &'a self,
+    _token: &'a GateToken,
     bind: Option<IpAddr>,
     to: SocketAddr,
     _host: Option<&'a str>,
@@ -155,6 +196,7 @@ impl NetIo for PlainNetIo {
 
   fn resolve<'a>(
     &'a self,
+    _token: &'a GateToken,
     host: &'a str,
     port: u16,
   ) -> LocalBoxFuture<'a, io::Result<Vec<SocketAddr>>> {
