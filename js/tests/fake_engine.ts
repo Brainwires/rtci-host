@@ -85,11 +85,18 @@ export class FakeEngine {
   }
   gateAttach() {
     this.attached = true;
-    this.calls.push(["gateAttach"]);
+    return this.result("gateAttach", [], 0) as number;
   }
   gateAnswer(ticket: number, allow: boolean, state: string) {
     this.answers.push([ticket, allow, state]);
     return 0;
+  }
+  networkCreate(options: string) {
+    return this.result(
+      "networkCreate",
+      [options],
+      Promise.resolve('{"network":40}'),
+    ) as Promise<string>;
   }
   pcCreate(config: string) {
     return this.result("pcCreate", [config], this.nextHandle++) as number;

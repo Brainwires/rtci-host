@@ -7,7 +7,12 @@ import {
   assertRejects,
   assertThrows,
 } from "@std/assert";
-import { createFfiTransport, toJson, UNSUPPORTED } from "../transport_ffi.ts";
+import {
+  createFfiTransport,
+  parseIceServerUrl,
+  toJson,
+  UNSUPPORTED,
+} from "../transport_ffi.ts";
 import { FakeEngine, FakeWaker, NO_GATE } from "./fake_engine.ts";
 
 function setup(opts: { poll?: boolean } = {}) {
@@ -333,5 +338,125 @@ Deno.test("transport: poll mode drains without a waker", async () => {
   const next = ops.op_webrtc_pc_next_events(pc);
   fake.push(pc, { type: "polled" });
   assertEquals(await next, [{ type: "polled" }]);
+  t.dispose();
+});
+
+Deno.test("transport: a failing gateAttach fails the first op, before any connection", () => {
+  const { fake, ops } = setup();
+  fake.results.gateAttach = () => fake.fail(-10, "engine poisoned");
+  const e = assertThrows(() => ops.op_webrtc_pc_create({})) as DOMException;
+  assertEquals(e.name, "OperationError");
+  assert(!fake.calls.some((c) => c[0] === "pcCreate"));
+  assert(fake.disposed);
+});
+
+Deno.test("transport: pc_close rejects waiting operations at once", async () => {
+  const { fake, waker, t, ops } = setup();
+  const pc = ops.op_webrtc_pc_create({});
+  fake.results.pcAddIceCandidate = 3;
+  const op = ops.op_webrtc_pc_add_ice_candidate(pc, { candidate: "x" });
+  assertEquals(waker.refs, 1);
+  ops.op_webrtc_pc_close(pc);
+  const e = await assertRejects(() => op);
+  assertEquals((e as DOMException).name, "InvalidStateError");
+  assertEquals(waker.refs, 0);
+  // The engine's own opdone for it later is ignored.
+  fake.push(pc, {
+    type: "opdone",
+    op: 3,
+    error: { kind: "InvalidStateError", message: "closed" },
+  });
+  waker.onWake!(7);
+  t.dispose();
+});
+
+Deno.test("transport: a negative sRD result is a synchronous rejection", () => {
+  const { fake, t, ops } = setup();
+  const pc = ops.op_webrtc_pc_create({});
+  fake.results.pcSetRemoteDescription = () => fake.fail(-1, "invalid type");
+  assertThrows(
+    () => ops.op_webrtc_pc_set_remote_description(pc, "bogus", ""),
+    TypeError,
+    "invalid type",
+  );
+  t.dispose();
+});
+
+Deno.test("transport: ICE servers are checked against the permissions before pcCreate", () => {
+  const fake = new FakeEngine();
+  const asked: unknown[] = [];
+  const t = createFfiTransport({
+    createEngine: () => fake.asEngine(),
+    createWaker: () => new FakeWaker(),
+    gate: {
+      decide: (r) => {
+        asked.push([r.kind, r.proto, r.host, r.port]);
+        return r.host === "stun.ok.example"
+          ? { allow: true, state: "granted" }
+          : { allow: false, state: "prompt" };
+      },
+    },
+  });
+  // deno-lint-ignore no-explicit-any
+  const ops = t.transport as any;
+  ops.op_webrtc_pc_create({ iceServers: [{ urls: ["stun:stun.ok.example"] }] });
+  assertEquals(asked, [["iceServer", "udp", "stun.ok.example", 3478]]);
+  const before = fake.calls.filter((c) => c[0] === "pcCreate").length;
+  assertThrows(
+    () =>
+      ops.op_webrtc_pc_create({
+        iceServers: [{ urls: ["stun:stun.ok.example", "turns:[2001:db8::1]"] }],
+      }),
+    Deno.errors.NotCapable,
+    "[2001:db8::1]:5349",
+  );
+  assertEquals(fake.calls.filter((c) => c[0] === "pcCreate").length, before);
+  assertThrows(
+    () =>
+      ops.op_webrtc_pc_set_ice_servers(1, {
+        iceServers: [{ urls: "turn:relay.example:3479?transport=tcp" }],
+      }),
+    Deno.errors.NotCapable,
+  );
+  assertEquals(asked.at(-1), ["iceServer", "tcp", "relay.example", 3479]);
+  // A URL that doesn't parse is the engine's SyntaxError: no check here.
+  asked.length = 0;
+  ops.op_webrtc_pc_create({ iceServers: [{ urls: ["http://nope"] }] });
+  assertEquals(asked, []);
+  t.dispose();
+});
+
+Deno.test("transport: ICE server URL parsing", () => {
+  assertEquals(parseIceServerUrl("stun:example.org"), {
+    url: "stun:example.org",
+    proto: "udp",
+    host: "example.org",
+    port: 3478,
+  });
+  assertEquals(parseIceServerUrl("stuns:example.org:443")?.port, 443);
+  assertEquals(parseIceServerUrl("stuns:example.org:443")?.proto, "tls");
+  assertEquals(parseIceServerUrl("turn:[::1]:9?transport=udp")?.host, "::1");
+  assertEquals(parseIceServerUrl("turn:a@b"), null);
+  assertEquals(parseIceServerUrl("stun:a:b:c"), null);
+  assertEquals(parseIceServerUrl("stun:a:70000"), null);
+  assertEquals(parseIceServerUrl("https://x"), null);
+});
+
+Deno.test("transport: networks are created asynchronously; the sync op is NotSupported", async () => {
+  const { fake, t, ops } = setup();
+  const e = assertThrows(() =>
+    ops.op_webrtc_network_create({ port: 0 })
+  ) as DOMException;
+  assertEquals(e.name, "NotSupportedError");
+  assert(!fake.calls.some((c) => c[0] === "networkCreate"));
+  assertEquals(await t.createNetwork({ port: 0 }), 40);
+  assertEquals(fake.calls.at(-1), ["networkCreate", '{"port":0}']);
+  fake.results.networkCreate = () =>
+    Promise.resolve('{"error":-8,"message":"refused"}');
+  await assertRejects(
+    () => t.createNetwork({}),
+    Deno.errors.NotCapable,
+    "refused",
+  );
   t.dispose();
 });

@@ -29,10 +29,56 @@ import {
   INVALID_STATE_ERROR,
   mapError,
   mapErrorKind,
+  NOT_CAPABLE,
   notSupported,
   OPERATION_ERROR,
 } from "./errors.ts";
-import { type Gate, isGateRequest } from "./gate.ts";
+import { type Gate, isGateRequest, netHost } from "./gate.ts";
+
+export interface IceServerTarget {
+  url: string;
+  proto: "udp" | "tcp" | "tls";
+  host: string;
+  port: number;
+}
+
+/** An ICE server URL's host and port (RFC 7064 / 7065, the defaults
+ * rtci-host uses: 3478, 5349 for `stuns:` / `turns:`), or `null` when it
+ * doesn't parse. */
+export function parseIceServerUrl(url: string): IceServerTarget | null {
+  const m = /^(stuns?|turns?):([^?]*)(?:\?(.*))?$/i.exec(url);
+  if (m === null) return null;
+  const scheme = m[1].toLowerCase();
+  const address = m[2];
+  if (address === "" || /[@/\\]/.test(address)) return null;
+  let host: string;
+  let portText: string | undefined;
+  if (address.startsWith("[")) {
+    const end = address.indexOf("]");
+    if (end < 0) return null;
+    host = address.slice(1, end);
+    const rest = address.slice(end + 1);
+    if (rest !== "" && !rest.startsWith(":")) return null;
+    portText = rest === "" ? undefined : rest.slice(1);
+  } else {
+    const parts = address.split(":");
+    if (parts.length > 2) return null;
+    host = parts[0];
+    portText = parts[1];
+  }
+  const tls = scheme === "stuns" || scheme === "turns";
+  let port = tls ? 5349 : 3478;
+  if (portText !== undefined) {
+    if (!/^\d{1,5}$/.test(portText)) return null;
+    port = Number(portText);
+    if (port === 0 || port > 65535) return null;
+  }
+  if (host === "") return null;
+  const transport = /(?:^|&)transport=(udp|tcp)(?:&|$)/i.exec(m[3] ?? "")?.[1]
+    ?.toLowerCase();
+  const proto = tls ? "tls" : transport === "tcp" ? "tcp" : "udp";
+  return { url, proto, host, port };
+}
 
 /** What the transport uses of the generated `Engine` class (tests pass a
  * fake). */
@@ -46,7 +92,7 @@ export interface EngineLike {
   drain(maxBytes: number): Uint8Array;
   pending(): number;
   wait(timeoutMs: number): Promise<number>;
-  gateAttach(): void;
+  gateAttach(): number;
   gateAnswer(ticket: number, allow: boolean, state: string): number;
   capabilities(kind: string, sender: boolean): string;
   certificateDrop(id: number): void;
@@ -65,7 +111,7 @@ export interface EngineLike {
   generateCertificate(algorithm: string, expiresAtMs: number): Promise<string>;
   networkAddresses(network: number): string;
   networkClose(network: number): number;
-  networkCreate(options: string): number | Promise<number>;
+  networkCreate(options: string): Promise<string>;
   networkTcpAddresses(network: number): string;
   pcAddIceCandidate(pc: number, candidate: string): number;
   pcClose(pc: number): number;
@@ -257,9 +303,18 @@ export function createFfiTransport(options: FfiTransportOptions) {
       }
       throw error;
     }
-    // Attached before any connection exists: the engine caches an
-    // unattached gate's refusals for a connection's whole life.
-    e.gateAttach();
+    // Attached before any connection exists: the engine refuses pcCreate
+    // until then (a connection asks for the interface list as it is made).
+    const attached = e.gateAttach();
+    if (typeof attached === "number" && attached < 0) {
+      const error = mapError(attached, e.lastError(), classes);
+      try {
+        e[Symbol.dispose]();
+      } catch {
+        // Already failed.
+      }
+      throw error;
+    }
     engine = e;
     if (!pollMode) {
       waker = (options.createWaker ?? threadSafeWaker)(onWake);
@@ -394,6 +449,7 @@ export function createFfiTransport(options: FfiTransportOptions) {
       // Deny.
     }
     try {
+      // -9: nothing waits for the ticket any more (late or duplicate).
       engine?.gateAnswer(event.ticket, answer.allow, answer.state);
     } catch (error) {
       report(error);
@@ -593,8 +649,15 @@ export function createFfiTransport(options: FfiTransportOptions) {
     op_webrtc_network_close(network: number) {
       num(getEngine().networkClose(network));
     },
-    op_webrtc_network_create(options: unknown) {
-      return createNetwork(options);
+    op_webrtc_network_create(_options: unknown): number {
+      // The engine creates a network asynchronously (each bind waits for
+      // the gate) and the factory's `createNetwork` is synchronous: it needs
+      // the factory to await `createNetwork` below (see the README).
+      throw notSupported(
+        classes,
+        "Deno.webrtc.createNetwork (asynchronous in rtci-ffi; the shared factory doesn't await it yet)",
+        "B2 follow-up",
+      );
     },
     op_webrtc_network_tcp_addresses(network: number) {
       return json(getEngine().networkTcpAddresses(network));
@@ -608,8 +671,16 @@ export function createFfiTransport(options: FfiTransportOptions) {
     op_webrtc_pc_close(pc: number) {
       if (engine === null) return;
       num(engine.pcClose(pc));
+      // Operations still waiting: InvalidStateError now (an `opdone` the
+      // engine sends for them later finds nothing to settle).
+      const state = handles.get(pc);
+      if (state !== undefined) {
+        endOperations(state);
+        updateRef();
+      }
     },
     op_webrtc_pc_create(config: unknown) {
+      checkIceServers(config);
       const handle = num(getEngine().pcCreate(toJson(config)));
       handleState(handle);
       return handle;
@@ -665,6 +736,7 @@ export function createFfiTransport(options: FfiTransportOptions) {
       return json(getEngine().pcSelectedPair(pc));
     },
     op_webrtc_pc_set_ice_servers(pc: number, config: unknown) {
+      checkIceServers(config);
       num(getEngine().pcSetIceServers(pc, toJson(config)));
     },
     op_webrtc_pc_set_local_description(pc: number, kind: string, sdp: string) {
@@ -701,24 +773,65 @@ export function createFfiTransport(options: FfiTransportOptions) {
     },
   });
 
-  /** `Deno.webrtc.createNetwork`'s op, the one place that knows how the
-   * engine creates a network (rtci-host's async gate makes it asynchronous
-   * in rtci-ffi; the factory's `createNetwork` is synchronous today). */
-  function createNetwork(options: unknown): number {
-    const result = getEngine().networkCreate(toJson(options));
-    if (typeof result === "number") return num(result);
-    // An asynchronous engine call: the factory can't take a Promise yet.
-    Promise.resolve(result).then(
-      (handle) => {
-        if (handle >= 0) engine?.networkClose(handle);
-      },
-      noop,
-    );
-    throw notSupported(
-      classes,
-      "Deno.webrtc.createNetwork with an asynchronous engine",
-      "B2 follow-up (the factory awaiting network creation)",
-    );
+  /** Creates a network: `Engine.networkCreate` resolves to
+   * `{"network":handle}` or `{"error":code,"message"}` once its sockets are
+   * bound (the gate's requests are answered meanwhile, by the waker). The
+   * one place that knows the engine's form; `op_webrtc_network_create`
+   * becomes this once the factory awaits it. */
+  async function createNetwork(options: unknown): Promise<number> {
+    const text = await getEngine().networkCreate(toJson(options));
+    const value = JSON.parse(text);
+    if (typeof value?.error === "number") {
+      throw mapError(value.error, String(value.message ?? ""), classes);
+    }
+    if (typeof value?.network !== "number") {
+      throw mapError(
+        OPERATION_ERROR,
+        `unexpected networkCreate result ${text}`,
+        classes,
+      );
+    }
+    return value.network;
+  }
+
+  /** Front end A's constructor and `setConfiguration()` throw NotCapable
+   * for an ICE server the permissions refuse; rtci-ffi asks the gate only
+   * when a connection first uses the server (an `icecandidateerror`). Each
+   * server is asked here first, as the built-in check does (prompting the
+   * same way). URLs that don't parse are left to the engine's SyntaxError. */
+  function checkIceServers(config: unknown) {
+    const servers = (config as { iceServers?: unknown })?.iceServers;
+    if (!Array.isArray(servers)) return;
+    const targets: IceServerTarget[] = [];
+    for (const server of servers) {
+      const urls = (server as { urls?: unknown })?.urls;
+      for (const url of Array.isArray(urls) ? urls : [urls]) {
+        const target = parseIceServerUrl(String(url));
+        if (target === null) return;
+        targets.push(target);
+      }
+    }
+    for (const t of targets) {
+      const answer = options.gate.decide({
+        type: "gaterequest",
+        ticket: 0,
+        kind: "iceServer",
+        dir: "connect",
+        proto: t.proto,
+        host: t.host,
+        port: t.port,
+        resolvedFrom: null,
+      });
+      if (!answer.allow) {
+        throw mapError(
+          NOT_CAPABLE,
+          `Requires net access to "${
+            netHost(t.host, t.port)
+          }" for the ICE server ${t.url} (the permission is ${answer.state})`,
+          classes,
+        );
+      }
+    }
   }
 
   /** Closes the engine (every connection and network) and ends its
@@ -752,6 +865,8 @@ export function createFfiTransport(options: FfiTransportOptions) {
 
   return {
     transport,
+    /** `createNetwork` for a factory that awaits it (see the op). */
+    createNetwork,
     refOpPromise,
     unrefOpPromise,
     deferred,
