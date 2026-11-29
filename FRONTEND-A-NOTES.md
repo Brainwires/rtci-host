@@ -261,3 +261,22 @@ fork's unit `webrtc_*` tests and WPT webrtc.
   `add_ice_candidate` (RemoteCandidate), `add_server`
   (IceServerResolved), `mdns_permitted`, `net::bind_plan` and
   `ice_transport::host_addresses` (Bind).
+
+## 9. Taking rtci-host 0.2 (rtci 0.4)
+
+- `Cargo.toml`: `rtci-host = "0.2"`, and `rtci = "0.4"` wherever the fork
+  names rtci itself (its lockfile moves every `rtci-*` crate to 0.4.0
+  together). rtci 0.4 removes and changes no API, so code the fork writes
+  against rtci types still builds.
+- No `rtci-host` API changed: `JsEvent` has no new variant, `Peer`,
+  `NetIo`, `NetGate` and the media methods keep their signatures. The JS
+  files need nothing.
+- Datagram-too-big reports need nothing from the front end: the host's own
+  send path recognises `EMSGSIZE` / `WSAEMSGSIZE` on the sockets `NetIo`
+  hands it (`RoutedNetIo`'s included, as long as a refused send comes back
+  as that OS error) and tells the engine; `OnPathMtuExceeded` stays inside
+  the host (no W3C event).
+- WPT expectations to recheck: anything reading a received packet's
+  `mid` / `rid` header extensions after the first RTCP report (rtci 0.4
+  stops sending them, as libwebrtc does), and RTCP BYE timing in tests
+  that call the engine's `replace_track(None)` directly (the host does not).

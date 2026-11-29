@@ -158,6 +158,24 @@ the common `if (e.candidate) pc.addIceCandidate(e.candidate)` never relays
 the `null` candidate, and on rtci's default such a connection would stay
 `disconnected` for ever.
 
+### Datagrams too big for the path
+
+A send the socket refuses for its size (`EMSGSIZE`, Windows's `WSAEMSGSIZE`)
+is reported to the engine (`RTCPeerConnection::handle_datagram_too_big`, rtci
+0.4; RFC 6347 4.1.1.1, RFC 9147 section 4.4), on a direct path and on a TURN
+relay's (traced to the relayed path by the datagram the TURN message carried).
+A refused send names no MTU, so the engine assumes the family's minimum (576
+or 1280). A DTLS datagram is quoted, which validates the report and lowers
+SCTP's packet size too; an SRTP datagram goes unquoted and reaches the DTLS
+handshake alone. The engine's `OnPathMtuExceeded` then cuts the RTP this crate
+packetizes (`write_frame`) for the path; it is not a W3C event and reaches no
+front end. The sockets read no ICMP errors (Packet Too Big, Fragmentation
+Needed), so a smaller MTU only a router on the path knows is not learned.
+
+`write_frame` cuts each frame so that its RTP packets, with the header
+extensions the engine adds (`RTCRtpSender::max_packet_expansion`, RFC 7941
+section 4.2.2), stay within 1200 octets.
+
 ## Threading
 
 The engine is single-threaded (`Rc` / `RefCell`) and spawns `!Send` tasks on
@@ -172,7 +190,7 @@ gate refusal). Each front end maps it to its own error classes.
 
 ## Status
 
-Pre-1.0 and not externally audited. Tested with `rtci` 0.3.
+Pre-1.0 and not externally audited. Tested with `rtci` 0.4.
 
 ## Bundled media
 

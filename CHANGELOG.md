@@ -11,6 +11,10 @@ may break).
 
 #### Changed
 
+- Built on `rtci-host` 0.2 (`rtci` 0.4): the engine's 0.4 behaviour and
+  the datagram-too-big reports (0.2.0, below) reach the library unchanged. The
+  library's version, and so `buildId()` (`rtci-ffi/0.1.0`), is unchanged:
+  no call or event of its ABI changed.
 - Every value crosses in a buffer the caller provides, so the shim runs
   under `--allow-ffi=<the library>`: results go to an `(out, cap)` pair and
   the call returns their length (`takeResult` for one that didn't fit),
@@ -54,6 +58,83 @@ may break).
 - `networkCreate` is asynchronous: a Promise of `{"network": handle}` or
   `{"error": code, "message"}`, its binds waiting for the gate.
 - `gateAttach` returns 0 or an error code.
+
+### 0.2.0
+
+Tested with `rtci` 0.4 (was 0.3). A 0.x minor bump because rtci's types are
+in this crate's API (`Peer::create_data_channel` takes rtci's
+`RTCDataChannelInit`); no API of this crate is removed or changed, and
+`JsEvent` has no new variant.
+
+#### Changed (rtci 0.4)
+
+- Built on `rtci` 0.4. Of its behaviour changes, these reach a connection
+  of this crate, and are kept (each is what browsers do, or what W3C and the
+  RFCs ask; none conflicts with what this crate promises a front end):
+  - Each SSRC's packets stop carrying the MID, RtpStreamId and
+    RepairedRtpStreamId header extensions once the peer's RTCP has reported
+    on them (RFC 7941 4.2.3, RFC 9143 15; libwebrtc does the same, and
+    browsers keep the SSRC they bound). A new SSRC, a changed value or a
+    completed negotiation sends them again; RTX packets always carry them.
+    The setting for the old form
+    (`with_sdes_header_extensions_on_every_packet`) is left off: W3C
+    promises nothing about which packets carry them. A `readRtp()` reader
+    sees received packets without them after the first report.
+  - The engine's pacer shares its queue among the waiting video streams by
+    their encodings' `priority` (RFC 8835 4.1, the W3C `priority`
+    weights) instead of releasing in the order written. This crate's
+    `FactorPacer` keeps the pacer and its rate: what it counts as held (for
+    the queue time limit's drain rate) is now kept per SSRC and removed by
+    sequence number as each packet leaves, so interleaved streams, and
+    padding the pacer makes, no longer skew it. The priority weights reach
+    the engine pacer through it unchanged (an RTCP carrier).
+  - RFC 8888 feedback leaves early once a stream has a report's share
+    waiting (about 11,800 packets a second on one stream at the 50 ms
+    interval), instead of waiting for the interval and splitting.
+  - DTLS 1.2: a bad handshake message in a record that authenticates ends
+    the association with a fatal alert (the DTLS transport, then the
+    connection, goes `failed`), where three kinds were dropped silently.
+  - SCTP drops a DATA chunk above the largest TSN while its advertised
+    window is 0 (RFC 9260 6.2), rather than taking a probe into leftover
+    space.
+  - A received `a=remote-candidates` is parsed and ignored (RFC 9429 5.8):
+    an answer names the pair this side's agent selected. Browsers never
+    send it; two ICE-lite agents (`ice_lite`) are unchanged.
+  - The other changes (FEC policy, RFC 7728 pause, H.264 / H.265 format
+    parameters by direction, the XR blocks a peer asks for, RTX
+    association by request) apply where the engine's defaults run them;
+    this crate changes none of their settings.
+- `removeTrack` / `replaceTrack(null)` no longer say RTCP BYE in rtci 0.4,
+  but only through the engine's own `replace_track(None)`, which this crate
+  never calls: a sender without a track is paused here (`set_sender_paused`)
+  and its engine streams stay bound, as before. Nothing changes.
+- The abs-capture-time element this crate writes on a frame's first packet
+  is left out in the last second of a month and the one after (RFC 7164
+  section 5), as rtci 0.4's `write_rtp_with_capture_time` does.
+- `with_ice_failed_without_end_of_candidates(true)` stays (see "End of
+  candidates" in the README).
+
+#### Added
+
+- A send the socket refuses for its size (`EMSGSIZE`, Windows's
+  `WSAEMSGSIZE`) is reported to the engine with rtci 0.4's
+  `RTCPeerConnection::handle_datagram_too_big` (RFC 6347 4.1.1.1, RFC 9147
+  4.4): on a direct path from the send itself, and through a TURN relay by
+  tracing the refused TURN message back to the relayed datagram it carried
+  (the last 16 relayed datagrams' first 32 octets are kept for that). A
+  DTLS datagram is quoted, so the engine validates the report and lowers
+  SCTP's packet size too; SRTP and STUN go unquoted. The sockets read no
+  ICMP errors.
+- The engine's `OnPathMtuExceeded` is taken: the RTP `write_frame` cuts is
+  sized for the path from the next frame (the smallest datagram reported,
+  less SRTP's largest tag). It is logged, not sent to JavaScript (no W3C
+  event).
+- `write_frame` sizes its RTP payloads with rtci 0.4's
+  `RTCRtpSender::max_packet_expansion` (RFC 7941 4.2.2): a packet with the
+  header extensions the engine adds stays within 1200 octets, where it
+  could reach about 1218. A frame takes a packet more now and then. When the
+  expansion or the path changes, the packetizer is made again on the same
+  sequence numbers and timestamps.
 
 ### 0.1.0
 
