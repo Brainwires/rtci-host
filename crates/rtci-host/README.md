@@ -137,6 +137,19 @@ kinds of gate. Operations finish in the order they were made.
 `Network::new` asks synchronously only (`None` is a refusal). With an
 asynchronous gate, use `Network::create(..).await`.
 
+### End of candidates
+
+A connection ends its own gathering: once every bind and ICE server has
+answered, the engine is told, `icegatheringstatechange` goes `complete`,
+and the front end fires its `icecandidate` event with a `null` candidate.
+The peer's end is the front end's to pass on: `add_ice_candidate` with an
+empty candidate (what `addIceCandidate()`, `addIceCandidate(null)` and
+`{candidate: ""}` mean), or `a=end-of-candidates` in a remote description.
+A remote description without `a=ice-options:trickle` counts as one too.
+ICE reports `failed` only with both ends signalled (W3C webrtc-pc 5.6.4,
+rtci 0.3); before that a lost or never found path is `disconnected`, and
+the application restarts ICE or closes on its own timer.
+
 ## Threading
 
 The engine is single-threaded (`Rc` / `RefCell`) and spawns `!Send` tasks on
@@ -151,7 +164,7 @@ gate refusal). Each front end maps it to its own error classes.
 
 ## Status
 
-Pre-1.0 and not externally audited. Tested with `rtci` 0.2.
+Pre-1.0 and not externally audited. Tested with `rtci` 0.3.
 
 ## License
 

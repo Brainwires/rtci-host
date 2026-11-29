@@ -25,7 +25,7 @@ may break).
 
 ### 0.1.0
 
-First release, tested with `rtci` 0.2.
+First release, tested with `rtci` 0.3.
 
 #### Added
 
@@ -114,3 +114,37 @@ First release, tested with `rtci` 0.2.
   bind (it used to skip the gate).
 - `JsEvent` has a new variant (`OpDone`), so an exhaustive `match` on it needs
   an arm.
+
+#### Changed (rtci 0.3)
+
+- Built on `rtci` 0.3 (was 0.2). No API of this crate changes for it.
+- ICE is `failed` only once no candidate is to come (rtci 0.3, W3C
+  webrtc-pc 5.6.4): local gathering complete, which this crate signals to
+  the engine itself, and the peer's end-of-candidates (`add_ice_candidate`
+  with an empty candidate, `a=end-of-candidates`, or a remote description
+  without `a=ice-options:trickle`). Until then a lost or never found path is
+  `disconnected`. A front end must pass the application's
+  `addIceCandidate()` / `addIceCandidate(null)` / `{candidate: ""}` through
+  as an empty candidate; an application that never relays the peer's
+  end-of-candidates sees `disconnected`, not `failed`.
+- A connection with local candidates and none from the peer is no longer
+  failed by this crate as soon as both sides end their candidates: the
+  engine's RFC 8863 PAC timer (39.5 s with the defaults) waits for a check
+  from the peer, which can still form a peer-reflexive pair. With no local
+  candidate at all it still fails at once.
+- Answers list only the formats the offer has, in the offer's order: the
+  engine's own answer now (rtci 0.3's default), so this crate no longer
+  rewrites it (the payload-format filter of the Denext-Deno fork's
+  DENEXT.md item 565 is gone). Answers say `a=ice-options` as the offer did
+  (`trickle` alone to browsers).
+- After a remote answer, a sender's `getParameters().codecs` lists every
+  format of the answer this side can send, one the answer added beyond the
+  offer included (RFC 9429 section 5.11), in the answer's order.
+- A TURN username or credential that is not an RFC 8265 OpaqueString (a
+  control or default-ignorable code point) is refused with InvalidAccessError
+  when the servers are parsed (`IceServerSpec::parse`, so the constructor
+  and `setConfiguration`), as W3C webrtc-pc 4.4.1.5 asks and rtci 0.3 does
+  for its own configuration.
+- A remote answer with an `a=rtcp-fb` line its offer lacked is refused
+  (OperationError), and a received rid-id with `-` or `_` or over 255
+  characters is discarded (rtci 0.3 defaults).
