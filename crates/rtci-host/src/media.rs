@@ -2203,12 +2203,12 @@ impl Core {
   ) -> Result<serde_json::Value, Error> {
     let index = self.index_of(key)?;
     // webrtc-pc 5.2 getParameters(): the codecs negotiated for sending. The
-    // set is the engine's own (its sender's codecs: what this side offered
-    // that the answer accepted, or the formats of a remote offer this side
-    // can send), which a remote answer listing formats beyond the offer
-    // does not widen (DENEXT.md item 572); each is written as the remote
-    // description has it (its payload type and fmtp line, RFC 9429 5.3.1),
-    // in the remote m= line's order of preference.
+    // set is the engine's own (its sender's codecs: the formats of the
+    // remote description this side can send, since rtci 0.3 also those a
+    // remote answer added beyond the offer, RFC 9429 5.11, DENEXT.md item
+    // 572); each is written as the remote description has it (its payload
+    // type and fmtp line, RFC 9429 5.3.1), in the remote m= line's order of
+    // preference.
     let remote_section = self.negotiated_section_codecs(index, false);
     let remote_codecs = remote_section
       .clone()

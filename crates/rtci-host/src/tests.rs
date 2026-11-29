@@ -2024,15 +2024,19 @@ async fn answer_to_a_narrow_offer_lists_only_its_formats() {
   b.close();
 }
 
-// DENEXT.md item 572: an answer that lists formats beyond the offer (as
-// rtci's own answers do, RFC 9429 5.3.1) does not widen the codecs a sender
-// reports. The offerer set VP8 alone as its codec preference; the answer it
-// is given adds VP9, and sender getParameters() lists the engine's
-// negotiated codecs (VP8, with the answer's payload type), not VP9 (WPT
-// protocol/h265-level-id "Offer to send H265, answer to receive level-id=30
-// results in level-id=30", which counts them).
+// DENEXT.md item 572, as rtci 0.3 negotiates it: the offerer set VP8 alone
+// as its codec preference, and the answer it is given (as another stack
+// writes one) adds VP9 beyond the offer (RFC 9429 5.3.1). Sender
+// getParameters() lists the engine's send codecs, which since rtci 0.3 are
+// the answer's formats this side can send, the added VP9 included (RFC 9429
+// 5.11, W3C [[SendCodecs]] "the codecs that description negotiates for
+// sending"; rtci jsep-91, WPT protocol/additional-codecs): VP8 first, as the
+// answer lists them, each with the answer's payload type. rtci 0.2 left VP9
+// out. Our own answers no longer add formats at all (rtci 0.3's
+// `with_answer_offered_formats_only` default), which is what WPT
+// protocol/h265-level-id counts.
 #[tokio::test]
-async fn sender_codecs_are_the_offered_ones_the_answer_accepted() {
+async fn sender_codecs_are_the_answers_sendable_formats() {
   let a = new_peer();
   let b = new_peer();
   let vp8 = crate::media::capabilities("video", true)
@@ -2100,15 +2104,18 @@ async fn sender_codecs_are_the_offered_ones_the_answer_accepted() {
   let answered = section_formats(&widened)[0].clone();
   let params = a.media(|core| core.sender_parameters(key)).unwrap();
   let codecs = params["codecs"].as_array().cloned().unwrap_or_default();
-  assert!(
-    codecs.iter().any(|c| c["mimeType"]
-      .as_str()
-      .is_some_and(|m| m.eq_ignore_ascii_case("video/VP8"))),
-    "{params}"
-  );
+  let position = |mime: &str| {
+    codecs.iter().position(|c| {
+      c["mimeType"]
+        .as_str()
+        .is_some_and(|m| m.eq_ignore_ascii_case(mime))
+    })
+  };
+  let vp8_at = position("video/VP8").expect("VP8 is a send codec");
+  let vp9_at = position("video/VP9").expect("the answer's VP9 is one too");
+  assert!(vp8_at < vp9_at, "in the answer's order: {params}");
+  assert_eq!(codecs[vp9_at]["payloadType"], u64::from(pt), "{params}");
   for c in &codecs {
-    let mime = c["mimeType"].as_str().unwrap_or_default();
-    assert!(!mime.eq_ignore_ascii_case("video/VP9"), "{params}");
     let codec_pt = c["payloadType"].as_u64().unwrap().to_string();
     assert!(answered.contains(&codec_pt), "{codec_pt}: {params}");
   }
