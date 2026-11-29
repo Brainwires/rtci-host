@@ -1,0 +1,771 @@
+// Copyright 2026 Brainwires. MIT OR Apache-2.0.
+
+// Front end B's `transport`: the WebRTC ops the shared W3C factories call
+// (their names and signatures: the header comment of vendor/01_webrtc.js),
+// implemented over rtci-ffi's `Engine`.
+//
+// - Calls: one synchronous FFI call per op; structured arguments go as
+//   JSON, results come back as JSON; a negative number or an empty string
+//   is an error, thrown as front end A's class (errors.ts).
+// - Events: the engine calls a thread-safe callback (the waker) when events
+//   are queued; it drains them in one call (events.ts), answers the gate's
+//   requests (handle 0, gate.ts) and resolves each connection's
+//   `pc_next_events` promise with its batch.
+// - Keeping the process alive: the factories `refOpPromise` /
+//   `unrefOpPromise` their pending event promises (an idle connection must
+//   not keep the process alive, an open one must). The waker callback is
+//   ref'd exactly while one of those promises (or a two-phase operation) is
+//   pending and ref'd, as front end A's op promises keep the event loop.
+// - Two-phase operations (rtci-host's async gate): `pc_set_remote_description`
+//   and `pc_add_ice_candidate` return 0 (done) or an operation id whose
+//   outcome is a later `{"type":"opdone","op":N,"error"?}` event; the op then
+//   returns a Promise settled by that event.
+// - Ops rtci-ffi doesn't have yet throw NotSupportedError (UNSUPPORTED).
+
+import { decodeBatch, ENGINE_HANDLE } from "./events.ts";
+import {
+  defaultErrorClasses,
+  type ErrorClasses,
+  INVALID_STATE_ERROR,
+  mapError,
+  mapErrorKind,
+  notSupported,
+  OPERATION_ERROR,
+} from "./errors.ts";
+import { type Gate, isGateRequest } from "./gate.ts";
+
+/** What the transport uses of the generated `Engine` class (tests pass a
+ * fake). */
+export interface EngineLike {
+  id(): number;
+  isPoisoned(): boolean;
+  lastError(): string;
+  lastErrorCode(): number;
+  setWaker(pointer: never): void;
+  clearWaker(): void;
+  drain(maxBytes: number): Uint8Array;
+  pending(): number;
+  wait(timeoutMs: number): Promise<number>;
+  gateAttach(): void;
+  gateAnswer(ticket: number, allow: boolean, state: string): number;
+  capabilities(kind: string, sender: boolean): string;
+  certificateDrop(id: number): void;
+  certificateFromPem(pem: string): string;
+  certificateToPem(id: number): string;
+  dcClose(pc: number, channel: number): number;
+  dcId(pc: number, channel: number): number;
+  dcSend(
+    pc: number,
+    channel: number,
+    text: boolean,
+    data: Uint8Array<ArrayBuffer>,
+  ): number;
+  dcSetLowThreshold(pc: number, channel: number, threshold: number): number;
+  fakeMediaDevices(): boolean;
+  generateCertificate(algorithm: string, expiresAtMs: number): Promise<string>;
+  networkAddresses(network: number): string;
+  networkClose(network: number): number;
+  networkCreate(options: string): number | Promise<number>;
+  networkTcpAddresses(network: number): string;
+  pcAddIceCandidate(pc: number, candidate: string): number;
+  pcClose(pc: number): number;
+  pcCreate(config: string): number;
+  pcCreateAnswer(pc: number): string;
+  pcCreateDataChannel(pc: number, init: string): string;
+  pcCreateOffer(pc: number, iceRestart: boolean): string;
+  pcDescriptions(pc: number): string;
+  pcGetStats(
+    pc: number,
+    key: number,
+    selected: boolean,
+    sender: boolean,
+  ): string;
+  pcIceSelectedPair(pc: number): string;
+  pcSelectedPair(pc: number): string;
+  pcSetIceServers(pc: number, config: string): number;
+  pcSetLocalDescription(pc: number, kind: string, sdp: string): number;
+  pcSetRemoteDescription(pc: number, kind: string, sdp: string): number;
+  setLogLevel(level: string): number;
+  [Symbol.dispose](): void;
+}
+
+/** The waker: a thread-safe callback's pointer, ref'd while the process
+ * must stay alive for events. */
+export interface WakerLike {
+  pointer: unknown;
+  ref(): void;
+  unref(): void;
+}
+
+export type WakerFactory = (onWake: (engineId: number) => void) => WakerLike;
+
+// The callbacks are never closed (rtci-ffi: a call may be in flight on the
+// notifier thread after `clearWaker`) and kept reachable here, unref'd.
+const retainedWakers: WakerLike[] = [];
+
+/** `Deno.UnsafeCallback.threadSafe` over `(u32) -> void`. */
+export const threadSafeWaker: WakerFactory = (onWake) => {
+  const callback = Deno.UnsafeCallback.threadSafe(
+    { parameters: ["u32"], result: "void" } as const,
+    (id: number) => onWake(id),
+  );
+  // threadSafe() returns it ref'd; it is ref'd only while events are awaited.
+  callback.unref();
+  const waker: WakerLike = {
+    pointer: callback.pointer,
+    ref: () => void callback.ref(),
+    unref: () => void callback.unref(),
+  };
+  retainedWakers.push(waker);
+  return waker;
+};
+
+export interface FfiTransportOptions {
+  /** Makes the engine (called once, on the first op that needs it). */
+  createEngine: () => EngineLike;
+  gate: Gate;
+  /** `"thread-safe"` (default): the engine wakes JavaScript through a
+   * thread-safe callback. `"poll"`: JavaScript polls (`Engine.wait` while
+   * events are awaited, an unref'd timer otherwise), for a runtime whose
+   * thread-safe callbacks misbehave, and for the benchmarks. */
+  wake?: "thread-safe" | "poll";
+  createWaker?: WakerFactory;
+  /** The most bytes one drain takes (default 4 MiB; 0: everything). */
+  maxDrainBytes?: number;
+  /** The idle poll interval in `"poll"` mode (default 50 ms). */
+  pollIntervalMs?: number;
+  errors?: ErrorClasses;
+  reportError?: (error: unknown) => void;
+}
+
+interface Waiter {
+  promise: Promise<unknown[] | null>;
+  resolve: (events: unknown[] | null) => void;
+  refed: boolean;
+}
+
+interface Operation {
+  resolve: () => void;
+  reject: (error: Error) => void;
+}
+
+interface HandleState {
+  queue: unknown[];
+  waiter: Waiter | null;
+  ended: boolean;
+  ops: Map<number, Operation>;
+}
+
+type TimerId = ReturnType<typeof setTimeout>;
+
+type Tracked =
+  | { kind: "events"; handle: number }
+  | { kind: "timer"; id: TimerId };
+
+const noop = () => {};
+
+/** Encodes an op's structured argument; byte arrays become number arrays
+ * (serde's `Vec<u8>`), as front end A's serde_v8 takes them. */
+export function toJson(value: unknown): string {
+  return JSON.stringify(value ?? null, (_key, v) => {
+    if (ArrayBuffer.isView(v)) {
+      return Array.from(new Uint8Array(v.buffer, v.byteOffset, v.byteLength));
+    }
+    if (v instanceof ArrayBuffer) return Array.from(new Uint8Array(v));
+    return v;
+  });
+}
+
+/** The ops rtci-ffi doesn't have yet: op name -> the plan step that adds it. */
+export const UNSUPPORTED: Readonly<
+  Record<string, { what: string; step: string }>
+> = Object.freeze({
+  // RTCIceTransport without a connection.
+  ice_add_remote_candidate: { what: "RTCIceTransport", step: "B3" },
+  ice_create: { what: "RTCIceTransport", step: "B3" },
+  ice_gather: { what: "RTCIceTransport", step: "B3" },
+  ice_local_parameters: { what: "RTCIceTransport", step: "B3" },
+  ice_next_events: { what: "RTCIceTransport", step: "B3" },
+  ice_selected_pair: { what: "RTCIceTransport", step: "B3" },
+  ice_start: { what: "RTCIceTransport", step: "B3" },
+  ice_stop: { what: "RTCIceTransport", step: "B3" },
+  // Media.
+  pc_add_transceiver: { what: "Media (transceivers)", step: "B3" },
+  pc_attach_track: { what: "Media (tracks)", step: "B3" },
+  receiver_muted: { what: "Media (receivers)", step: "B3" },
+  receiver_parameters: { what: "Media (receivers)", step: "B3" },
+  receiver_read_frames: { what: "Media (Deno.webrtc.readFrames)", step: "B3" },
+  receiver_read_rtp: { what: "Media (Deno.webrtc.readRtp)", step: "B3" },
+  receiver_request_key_frame: { what: "Media (key frames)", step: "B3" },
+  receiver_sources: { what: "Media (contributing sources)", step: "B3" },
+  sender_fake_frame: { what: "Media (fake capture)", step: "B3" },
+  sender_parameters: { what: "Media (senders)", step: "B3" },
+  sender_send_dtmf: { what: "Media (DTMF)", step: "B3" },
+  sender_set_paused: { what: "Media (senders)", step: "B3" },
+  sender_set_streams: { what: "Media (senders)", step: "B3" },
+  sender_set_track_codec: { what: "Media (EncodedMediaTrack)", step: "B3" },
+  sender_write_fake: { what: "Media (fake capture)", step: "B3" },
+  sender_write_frame: { what: "Media (EncodedMediaTrack)", step: "B3" },
+  sender_write_rtp: { what: "Media (RTP)", step: "B3" },
+  transceiver_set_codec_preferences: { what: "Media (codecs)", step: "B3" },
+  transceiver_set_direction: { what: "Media (transceivers)", step: "B3" },
+  transceiver_set_header_extensions: {
+    what: "Media (header extensions)",
+    step: "B3",
+  },
+  transceiver_stop: { what: "Media (transceivers)", step: "B3" },
+  // Encoded transforms (and SFrame over them).
+  receiver_transform: { what: "WebRTC Encoded Transform", step: "B4" },
+  sender_write_frame_at: { what: "WebRTC Encoded Transform", step: "B4" },
+});
+
+export function createFfiTransport(options: FfiTransportOptions) {
+  const classes = options.errors ?? defaultErrorClasses();
+  const report = options.reportError ??
+    ((error: unknown) => globalThis.reportError(error));
+  const maxDrainBytes = options.maxDrainBytes ?? 4 * 1024 * 1024;
+  const pollMode = options.wake === "poll";
+  const pollIntervalMs = options.pollIntervalMs ?? 50;
+
+  let engine: EngineLike | null = null;
+  let waker: WakerLike | null = null;
+  let wakerRefed = false;
+  let disposed = false;
+
+  const handles = new Map<number, HandleState>();
+  const tracked = new WeakMap<Promise<unknown>, Tracked>();
+  /** Pending, ref'd event promises plus pending two-phase operations. */
+  let refCount = 0;
+
+  // --- The engine ---------------------------------------------------------
+
+  function getEngine(): EngineLike {
+    if (engine !== null) return engine;
+    if (disposed) {
+      throw new classes.DOMException(
+        "the WebRTC engine was disposed",
+        "InvalidStateError",
+      );
+    }
+    const e = options.createEngine();
+    if (e.isPoisoned()) {
+      const error = mapError(e.lastErrorCode(), e.lastError(), classes);
+      try {
+        e[Symbol.dispose]();
+      } catch {
+        // Already failed.
+      }
+      throw error;
+    }
+    // Attached before any connection exists: the engine caches an
+    // unattached gate's refusals for a connection's whole life.
+    e.gateAttach();
+    engine = e;
+    if (!pollMode) {
+      waker = (options.createWaker ?? threadSafeWaker)(onWake);
+      e.setWaker(waker.pointer as never);
+    }
+    updateRef();
+    return e;
+  }
+
+  function errorFrom(code: number): Error {
+    return mapError(code, engine?.lastError() ?? "", classes);
+  }
+
+  /** A numeric result: negative is an error code. */
+  function num(result: number): number {
+    if (result < 0) throw errorFrom(result);
+    return result;
+  }
+
+  /** A string result: empty is an error (the thread's last error). */
+  function str(result: string): string {
+    if (result === "") {
+      const code = engine?.lastErrorCode() ?? 0;
+      throw errorFrom(code < 0 ? code : OPERATION_ERROR);
+    }
+    return result;
+  }
+
+  const json = (result: string): unknown => JSON.parse(str(result));
+
+  function handleState(handle: number): HandleState {
+    let state = handles.get(handle);
+    if (state === undefined) {
+      state = { queue: [], waiter: null, ended: false, ops: new Map() };
+      handles.set(handle, state);
+    }
+    return state;
+  }
+
+  // --- Keeping the process alive ------------------------------------------
+
+  function updateRef() {
+    const want = refCount > 0 && !disposed;
+    if (pollMode) {
+      schedulePoll();
+      return;
+    }
+    if (waker === null || want === wakerRefed) return;
+    wakerRefed = want;
+    if (want) waker.ref();
+    else waker.unref();
+  }
+
+  function refOpPromise(promise: Promise<unknown>) {
+    const info = tracked.get(promise);
+    if (info === undefined) return;
+    if (info.kind === "timer") {
+      Deno.refTimer(info.id);
+      return;
+    }
+    const waiter = handles.get(info.handle)?.waiter;
+    if (waiter?.promise !== promise || waiter.refed) return;
+    waiter.refed = true;
+    refCount++;
+    updateRef();
+  }
+
+  function unrefOpPromise(promise: Promise<unknown>) {
+    const info = tracked.get(promise);
+    if (info === undefined) return;
+    if (info.kind === "timer") {
+      Deno.unrefTimer(info.id);
+      return;
+    }
+    const waiter = handles.get(info.handle)?.waiter;
+    if (waiter?.promise !== promise || !waiter.refed) return;
+    waiter.refed = false;
+    refCount--;
+    updateRef();
+  }
+
+  /** `op_void_async_deferred`: settled on a later turn of the event loop
+   * (a timer; ref'd until `unrefOpPromise`). */
+  function deferred(): Promise<void> {
+    let id!: TimerId;
+    const promise = new Promise<void>((resolve) => {
+      id = setTimeout(resolve, 0);
+    });
+    tracked.set(promise, { kind: "timer", id });
+    return promise;
+  }
+
+  // --- Events -------------------------------------------------------------
+
+  function settleWaiter(state: HandleState, handle: number) {
+    const waiter = state.waiter;
+    if (waiter === null) return;
+    if (state.queue.length > 0) {
+      const batch = state.queue;
+      state.queue = [];
+      state.waiter = null;
+      if (waiter.refed) refCount--;
+      waiter.resolve(batch);
+    } else if (state.ended) {
+      state.waiter = null;
+      if (waiter.refed) refCount--;
+      handles.delete(handle);
+      waiter.resolve(null);
+    }
+  }
+
+  function endOperations(state: HandleState) {
+    for (const op of state.ops.values()) {
+      refCount--;
+      op.reject(
+        mapError(
+          INVALID_STATE_ERROR,
+          "The RTCPeerConnection closed before the operation finished",
+          classes,
+        ),
+      );
+    }
+    state.ops.clear();
+  }
+
+  function answerGate(event: Record<string, unknown>) {
+    if (!isGateRequest(event)) return;
+    let answer = { allow: false, state: "denied" };
+    try {
+      answer = options.gate.decide(event);
+    } catch {
+      // Deny.
+    }
+    try {
+      engine?.gateAnswer(event.ticket, answer.allow, answer.state);
+    } catch (error) {
+      report(error);
+    }
+  }
+
+  /** Takes one batch and delivers it. */
+  function drainOnce(): number {
+    if (engine === null || disposed) return 0;
+    const records = decodeBatch(engine.drain(maxDrainBytes));
+    const touched = new Set<number>();
+    for (const { handle, event } of records) {
+      if (handle === ENGINE_HANDLE) {
+        if (event !== null) answerGate(event);
+        continue;
+      }
+      const state = handleState(handle);
+      touched.add(handle);
+      if (event === null) {
+        state.ended = true;
+        endOperations(state);
+      } else if (event.type === "opdone" && typeof event.op === "number") {
+        const op = state.ops.get(event.op);
+        if (op !== undefined) {
+          state.ops.delete(event.op);
+          refCount--;
+          if (event.error === undefined || event.error === null) op.resolve();
+          else op.reject(mapErrorKind(event.error, classes));
+        }
+      } else {
+        state.queue.push(event);
+      }
+    }
+    for (const handle of touched) {
+      const state = handles.get(handle);
+      if (state !== undefined) settleWaiter(state, handle);
+    }
+    updateRef();
+    return records.length;
+  }
+
+  /** The waker: runs on JavaScript's thread; never throws. */
+  function onWake(_engineId: number) {
+    try {
+      drainOnce();
+    } catch (error) {
+      report(error);
+    }
+  }
+
+  // --- Poll mode ----------------------------------------------------------
+
+  let pollTimer: TimerId | null = null;
+  let waiting = false;
+
+  function schedulePoll() {
+    if (!pollMode || engine === null || disposed) return;
+    if (refCount > 0) {
+      // Events are awaited: block a pool thread in `wait` (its pending
+      // promise keeps the process alive, as it should now).
+      if (pollTimer !== null) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+      if (waiting) return;
+      waiting = true;
+      engine.wait(pollIntervalMs).then((count) => {
+        waiting = false;
+        if (count > 0) onWake(0);
+        schedulePoll();
+      }, (error) => {
+        waiting = false;
+        report(error);
+      });
+    } else if (pollTimer === null && !waiting) {
+      // Idle: an unref'd timer, so the process can exit.
+      const timer = setTimeout(() => {
+        pollTimer = null;
+        try {
+          if (engine !== null && engine.pending() > 0) onWake(0);
+        } catch (error) {
+          report(error);
+        }
+        schedulePoll();
+      }, pollIntervalMs);
+      Deno.unrefTimer(timer);
+      pollTimer = timer;
+    }
+  }
+
+  // --- Two-phase operations -----------------------------------------------
+
+  /** 0: done. Positive: an operation id, settled by its `opdone` event. */
+  function twoPhase(pc: number, result: number): Promise<void> | undefined {
+    num(result);
+    if (result === 0) return undefined;
+    const state = handleState(pc);
+    let op!: Operation;
+    const promise = new Promise<void>((resolve, reject) => {
+      op = { resolve, reject };
+    });
+    // Handled here too, so a caller that doesn't await it (the factories
+    // before they await these ops) never sees an unhandled rejection; a
+    // caller that awaits it still gets the rejection.
+    promise.then(undefined, noop);
+    if (state.ended) {
+      op.reject(
+        mapError(
+          INVALID_STATE_ERROR,
+          "The RTCPeerConnection is closed",
+          classes,
+        ),
+      );
+      return promise;
+    }
+    state.ops.set(result, op);
+    refCount++;
+    updateRef();
+    return promise;
+  }
+
+  // --- The ops ------------------------------------------------------------
+
+  const unsupported: Record<string, () => never> = {};
+  for (const [name, { what, step }] of Object.entries(UNSUPPORTED)) {
+    unsupported[`op_webrtc_${name}`] = () => {
+      throw notSupported(classes, what, step);
+    };
+  }
+
+  const transport = Object.freeze({
+    __proto__: null,
+    ...unsupported,
+
+    op_webrtc_capabilities(kind: string, sender: boolean) {
+      return json(getEngine().capabilities(kind, sender));
+    },
+    op_webrtc_certificate_drop(id: number) {
+      // From a FinalizationRegistry: never throws, never starts an engine.
+      try {
+        engine?.certificateDrop(id);
+      } catch {
+        // Gone with the engine.
+      }
+    },
+    op_webrtc_certificate_from_pem(pem: string) {
+      return json(getEngine().certificateFromPem(pem));
+    },
+    op_webrtc_certificate_to_pem(id: number) {
+      return str(getEngine().certificateToPem(id));
+    },
+    op_webrtc_dc_close(pc: number, channel: number) {
+      num(getEngine().dcClose(pc, channel));
+    },
+    op_webrtc_dc_id(pc: number, channel: number) {
+      return getEngine().dcId(pc, channel);
+    },
+    op_webrtc_dc_send(
+      pc: number,
+      channel: number,
+      text: boolean,
+      data: Uint8Array<ArrayBuffer>,
+    ) {
+      return num(getEngine().dcSend(pc, channel, text, data));
+    },
+    op_webrtc_dc_set_low_threshold(
+      pc: number,
+      channel: number,
+      threshold: number,
+    ) {
+      num(getEngine().dcSetLowThreshold(pc, channel, threshold));
+    },
+    op_webrtc_fake_media_devices() {
+      return getEngine().fakeMediaDevices();
+    },
+    op_webrtc_generate_certificate(algorithm: unknown, expiresAtMs: number) {
+      let pending: Promise<string>;
+      try {
+        pending = getEngine().generateCertificate(
+          toJson(algorithm),
+          expiresAtMs,
+        );
+      } catch (error) {
+        return Promise.reject(error);
+      }
+      return pending.then((text) => {
+        const value = JSON.parse(text);
+        if (typeof value?.error === "number") {
+          throw mapError(value.error, String(value.message ?? ""), classes);
+        }
+        return value;
+      });
+    },
+    op_webrtc_network_addresses(network: number) {
+      return json(getEngine().networkAddresses(network));
+    },
+    op_webrtc_network_close(network: number) {
+      num(getEngine().networkClose(network));
+    },
+    op_webrtc_network_create(options: unknown) {
+      return createNetwork(options);
+    },
+    op_webrtc_network_tcp_addresses(network: number) {
+      return json(getEngine().networkTcpAddresses(network));
+    },
+    op_webrtc_pc_add_ice_candidate(pc: number, candidate: unknown) {
+      return twoPhase(
+        pc,
+        getEngine().pcAddIceCandidate(pc, toJson(candidate)),
+      );
+    },
+    op_webrtc_pc_close(pc: number) {
+      if (engine === null) return;
+      num(engine.pcClose(pc));
+    },
+    op_webrtc_pc_create(config: unknown) {
+      const handle = num(getEngine().pcCreate(toJson(config)));
+      handleState(handle);
+      return handle;
+    },
+    op_webrtc_pc_create_answer(pc: number) {
+      return str(getEngine().pcCreateAnswer(pc));
+    },
+    op_webrtc_pc_create_data_channel(pc: number, init: unknown) {
+      return json(getEngine().pcCreateDataChannel(pc, toJson(init)));
+    },
+    op_webrtc_pc_create_offer(pc: number, iceRestart: boolean) {
+      return str(getEngine().pcCreateOffer(pc, iceRestart));
+    },
+    op_webrtc_pc_descriptions(pc: number) {
+      return json(getEngine().pcDescriptions(pc));
+    },
+    op_webrtc_pc_get_stats(
+      pc: number,
+      key: number,
+      selected: boolean,
+      sender: boolean,
+    ) {
+      return json(getEngine().pcGetStats(pc, key, selected, sender));
+    },
+    op_webrtc_pc_ice_selected_pair(pc: number) {
+      return json(getEngine().pcIceSelectedPair(pc));
+    },
+    op_webrtc_pc_next_events(pc: number): Promise<unknown[] | null> {
+      const state = handles.get(pc);
+      if (state === undefined) return Promise.resolve(null);
+      if (state.queue.length > 0) {
+        const batch = state.queue;
+        state.queue = [];
+        return Promise.resolve(batch);
+      }
+      if (state.ended) {
+        handles.delete(pc);
+        return Promise.resolve(null);
+      }
+      if (state.waiter !== null) return state.waiter.promise;
+      let resolve!: (events: unknown[] | null) => void;
+      const promise = new Promise<unknown[] | null>((r) => {
+        resolve = r;
+      });
+      // Ref'd, as an op promise is, until the factory unrefs it.
+      state.waiter = { promise, resolve, refed: true };
+      tracked.set(promise, { kind: "events", handle: pc });
+      refCount++;
+      updateRef();
+      return promise;
+    },
+    op_webrtc_pc_selected_pair(pc: number) {
+      return json(getEngine().pcSelectedPair(pc));
+    },
+    op_webrtc_pc_set_ice_servers(pc: number, config: unknown) {
+      num(getEngine().pcSetIceServers(pc, toJson(config)));
+    },
+    op_webrtc_pc_set_local_description(pc: number, kind: string, sdp: string) {
+      num(getEngine().pcSetLocalDescription(pc, kind, sdp));
+    },
+    // wpt100:hdrext: only the defaults until media (B3): a data-channel-only
+    // engine has no RTP header extensions to encrypt, and its offers carry
+    // an application section whenever a channel exists.
+    op_webrtc_pc_set_negotiation_options(
+      _pc: number,
+      rtpHeaderEncryptionPolicy: string,
+      alwaysNegotiateDataChannels: boolean,
+    ) {
+      if (
+        rtpHeaderEncryptionPolicy !== "negotiate" || alwaysNegotiateDataChannels
+      ) {
+        throw notSupported(
+          classes,
+          "rtpHeaderEncryptionPolicy / alwaysNegotiateDataChannels other than the defaults",
+          "B3",
+        );
+      }
+    },
+    op_webrtc_pc_set_remote_description(pc: number, kind: string, sdp: string) {
+      return twoPhase(pc, getEngine().pcSetRemoteDescription(pc, kind, sdp));
+    },
+    // No transceivers until media (B3): a data-channel-only connection has
+    // none to reconcile.
+    op_webrtc_pc_transceivers(_pc: number) {
+      return [];
+    },
+    op_webrtc_set_log_level(level: string) {
+      num(getEngine().setLogLevel(level));
+    },
+  });
+
+  /** `Deno.webrtc.createNetwork`'s op, the one place that knows how the
+   * engine creates a network (rtci-host's async gate makes it asynchronous
+   * in rtci-ffi; the factory's `createNetwork` is synchronous today). */
+  function createNetwork(options: unknown): number {
+    const result = getEngine().networkCreate(toJson(options));
+    if (typeof result === "number") return num(result);
+    // An asynchronous engine call: the factory can't take a Promise yet.
+    Promise.resolve(result).then(
+      (handle) => {
+        if (handle >= 0) engine?.networkClose(handle);
+      },
+      noop,
+    );
+    throw notSupported(
+      classes,
+      "Deno.webrtc.createNetwork with an asynchronous engine",
+      "B2 follow-up (the factory awaiting network creation)",
+    );
+  }
+
+  /** Closes the engine (every connection and network) and ends its
+   * threads. The waker callback stays allocated (unref'd). */
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    if (pollTimer !== null) clearTimeout(pollTimer);
+    for (const [handle, state] of handles) {
+      state.ended = true;
+      endOperations(state);
+      settleWaiter(state, handle);
+    }
+    handles.clear();
+    refCount = 0;
+    if (waker !== null && wakerRefed) {
+      waker.unref();
+      wakerRefed = false;
+    }
+    const e = engine;
+    engine = null;
+    if (e !== null) {
+      try {
+        e.clearWaker();
+        e[Symbol.dispose]();
+      } catch (error) {
+        report(error);
+      }
+    }
+  }
+
+  return {
+    transport,
+    refOpPromise,
+    unrefOpPromise,
+    deferred,
+    dispose,
+    /** For tests: deliver what is queued, as a wake does. */
+    onWake,
+    /** For tests: how many promises keep the process alive. */
+    get refCount() {
+      return refCount;
+    },
+    get engineStarted() {
+      return engine !== null;
+    },
+  };
+}
+
+export type FfiTransport = ReturnType<typeof createFfiTransport>;

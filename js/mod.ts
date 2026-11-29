@@ -1,0 +1,224 @@
+// Copyright 2026 Brainwires. MIT OR Apache-2.0.
+
+/**
+ * `rtci_webrtc.js`: the W3C WebRTC API for a Deno runtime without built-in
+ * WebRTC (Dodo, stock Deno), over the rtci-ffi library through plain FFI.
+ * The same shim runs on the Denext-Deno fork (which has WebRTC built in;
+ * `replace: true` puts this one in its place, for comparisons).
+ *
+ * ```ts
+ * import { install } from "./js/mod.ts";
+ * await install();
+ * const pc = new RTCPeerConnection();
+ * ```
+ *
+ * Run with `--unstable-ffi --allow-ffi=/abs/path/rtci_ffi.<target>.<ext>`
+ * (never a bare `--allow-ffi`), `--allow-read` of the library and its
+ * `.sha256`, and the net permissions the connections need. `--allow-ffi`
+ * gives the library full native rights: its permission gate is cooperative,
+ * not a sandbox (README, "Using WebRTC on Dodo via rtci-ffi").
+ *
+ * @module
+ */
+
+import webrtcScript from "./vendor/01_webrtc.js";
+import mediaDevicesScript from "./vendor/02_media_devices.js";
+import encodedTransformScript from "./vendor/03_encoded_transform.js";
+import sframeScript from "./vendor/04_sframe.js";
+import identityScript from "./vendor/06_identity.js";
+import { createEnv, DELTAS } from "./env.ts";
+import { createGate, type PermissionsLike } from "./gate.ts";
+import { type LibraryOptions, loadLibrary } from "./library.ts";
+import {
+  createFfiTransport,
+  type EngineLike,
+  type FfiTransport,
+} from "./transport_ffi.ts";
+import { defaultErrorClasses, notSupported } from "./errors.ts";
+
+export { DELTAS } from "./env.ts";
+export { EXPECTED_BUILD_ID, LibraryError } from "./library.ts";
+export { UNSUPPORTED } from "./transport_ffi.ts";
+
+export interface LoadOptions extends LibraryOptions {
+  /** Ask the user about a `prompt` permission state (default `true`; with
+   * `false` only granted permissions allow, as `--no-prompt`). */
+  prompt?: boolean;
+  /** How the engine wakes JavaScript (default `"thread-safe"`). */
+  wake?: "thread-safe" | "poll";
+  /** The engine's log level at start (`Deno.webrtc.setLogLevel`'s names). */
+  logLevel?: string;
+  /** Tests: the permissions the gate answers from. */
+  permissions?: PermissionsLike;
+}
+
+export interface InstallOptions extends LoadOptions {
+  /** Replace globals that already exist (the built-in WebRTC of the
+   * Denext-Deno fork). Default `false`: they are left alone. */
+  replace?: boolean;
+}
+
+/** The globals `install()` defines: the W3C classes front end A puts on
+ * every global object, and `RTCIdentityAssertion` (window only there). The
+ * encoded-transform and SFrame classes come with B4, `navigator.mediaDevices`
+ * with B3. */
+export const GLOBAL_NAMES = Object.freeze(
+  [
+    "MediaStream",
+    "MediaStreamTrack",
+    "MediaStreamTrackEvent",
+    "RTCCertificate",
+    "RTCDTMFSender",
+    "RTCDTMFToneChangeEvent",
+    "RTCDataChannel",
+    "RTCDataChannelEvent",
+    "RTCDtlsTransport",
+    "RTCError",
+    "RTCErrorEvent",
+    "RTCIceCandidate",
+    "RTCIceCandidatePair",
+    "RTCIceTransport",
+    "RTCIdentityAssertion",
+    "RTCPeerConnection",
+    "RTCPeerConnectionIceErrorEvent",
+    "RTCPeerConnectionIceEvent",
+    "RTCRtpReceiver",
+    "RTCRtpSender",
+    "RTCRtpTransceiver",
+    "RTCSctpTransport",
+    "RTCSessionDescription",
+    "RTCStatsReport",
+    "RTCTrackEvent",
+  ] as const,
+);
+
+// deno-lint-ignore no-explicit-any
+type Any = any;
+
+export interface RtciWebRtc {
+  /** The W3C classes by name (`RTCPeerConnection`, ...). */
+  classes: Readonly<Record<(typeof GLOBAL_NAMES)[number], Any>>;
+  /** `Deno.webrtc` (`createNetwork`, `setLogLevel`, certificates, ...). */
+  webrtc: Any;
+  /** The globals `install()` defined (empty for `load()`). */
+  installed: readonly string[];
+  /** Front end B's known differences from the built-in front end. */
+  deltas: readonly string[];
+  /** Closes every connection, ends the engine's threads, and removes the
+   * globals `install()` defined. */
+  dispose(): void;
+}
+
+/** Opens the library and builds the API without touching any global. */
+export async function load(options: LoadOptions = {}): Promise<RtciWebRtc> {
+  const lib = await loadLibrary(options);
+  const transport = createFfiTransport({
+    createEngine: () =>
+      new lib.Engine(
+        JSON.stringify(
+          options.logLevel ? { logLevel: options.logLevel } : {},
+        ),
+      ) as EngineLike,
+    gate: createGate({
+      prompt: options.prompt,
+      permissions: options.permissions,
+    }),
+    wake: options.wake,
+  });
+  return build(transport, []);
+}
+
+/** `build` over any transport (tests use a fake engine). */
+export function build(
+  transport: FfiTransport,
+  installed: string[],
+): RtciWebRtc {
+  const classes = defaultErrorClasses();
+  const factories: Record<string, Any> = {
+    webrtc: webrtcScript.createWebRtc,
+    mediaDevices: mediaDevicesScript.createMediaDevices,
+    encodedTransform: encodedTransformScript.createEncodedTransform,
+    sframe: sframeScript.createSFrame,
+    identity: identityScript.createIdentity,
+  };
+  const instances: Record<string, unknown> = {};
+  const module = (name: string): unknown => {
+    if (Object.hasOwn(instances, name)) return instances[name];
+    const factory = factories[name];
+    if (factory === undefined) {
+      // "transfer" (05_transfer.js): reached only through the runtime's
+      // structured-clone hooks, which a library can't register.
+      throw notSupported(classes, `The WebRTC module "${name}"`, "B4");
+    }
+    const instance = factory(transport.transport, env);
+    instances[name] = instance;
+    return instance;
+  };
+  const env = createEnv({ hooks: transport, module });
+  const webrtc = module("webrtc") as Any;
+  const named: Record<string, Any> = {};
+  for (const name of GLOBAL_NAMES) named[name] = webrtc[name];
+  const unload = () => transport.dispose();
+  globalThis.addEventListener("unload", unload);
+  return {
+    classes: Object.freeze(named) as RtciWebRtc["classes"],
+    webrtc: webrtc.webrtcNs,
+    installed,
+    deltas: DELTAS,
+    dispose() {
+      globalThis.removeEventListener("unload", unload);
+      transport.dispose();
+    },
+  };
+}
+
+/** Opens the library and defines the WebRTC globals (non-enumerable, as the
+ * runtime's), and `Deno.webrtc` where the `Deno` object allows it. */
+export async function install(
+  options: InstallOptions = {},
+): Promise<RtciWebRtc> {
+  const api = await load(options);
+  const installed: string[] = [];
+  const previous = new Map<string, PropertyDescriptor | undefined>();
+  const define = (target: object, name: string, value: unknown) => {
+    const before = Object.getOwnPropertyDescriptor(target, name);
+    if (before !== undefined && !options.replace) return false;
+    try {
+      Object.defineProperty(target, name, {
+        value,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+    } catch {
+      // A frozen or non-configurable target.
+      return false;
+    }
+    return { before };
+  };
+  for (const name of GLOBAL_NAMES) {
+    const done = define(globalThis, name, api.classes[name]);
+    if (done) {
+      previous.set(name, done.before);
+      installed.push(name);
+    }
+  }
+  const deno = (globalThis as Any).Deno;
+  const denoDone = deno ? define(deno, "webrtc", api.webrtc) : false;
+  if (denoDone) installed.push("Deno.webrtc");
+  return {
+    ...api,
+    installed: Object.freeze([...installed]),
+    dispose() {
+      api.dispose();
+      for (const [name, before] of previous) {
+        if (before === undefined) delete (globalThis as Any)[name];
+        else Object.defineProperty(globalThis, name, before);
+      }
+      if (denoDone) {
+        if (denoDone.before === undefined) delete deno.webrtc;
+        else Object.defineProperty(deno, "webrtc", denoDone.before);
+      }
+    },
+  };
+}
