@@ -50,16 +50,17 @@ webrtc.dispose(); // closes every connection, removes the globals
 
 Data channels: every op of `rtci-ffi` B1.
 
-| Op (`op_webrtc_*`)                                                                                                                                                                                                                          | Over                                                                    |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| `pc_create`, `pc_close`, `pc_create_offer`, `pc_create_answer`, `pc_set_local_description`, `pc_descriptions`, `pc_set_ice_servers`, `pc_get_stats`, `pc_selected_pair`, `pc_ice_selected_pair`, `pc_create_data_channel`, `pc_next_events` | `Engine.pc*`, events from the drain                                     |
-| `pc_set_remote_description`, `pc_add_ice_candidate`                                                                                                                                                                                         | `Engine.pc*`; 0 is done, an operation id resolves on its `opdone` event |
-| `dc_send`, `dc_close`, `dc_id`, `dc_set_low_threshold`                                                                                                                                                                                      | `Engine.dc*`                                                            |
-| `generate_certificate`, `certificate_to_pem`, `certificate_from_pem`, `certificate_drop`                                                                                                                                                    | `Engine.*Certificate*`                                                  |
-| `capabilities`, `fake_media_devices`, `set_log_level`                                                                                                                                                                                       | `Engine.*`                                                              |
-| `network_create`, `network_addresses`, `network_tcp_addresses`, `network_close`                                                                                                                                                             | `Engine.network*` (a synchronous `networkCreate` only, see below)       |
-| `pc_set_negotiation_options`                                                                                                                                                                                                                | the defaults only (`negotiate`, `false`)                                |
-| `pc_transceivers`                                                                                                                                                                                                                           | `[]` (no media yet)                                                     |
+| Op (`op_webrtc_*`)                                                                                                                                                                                                                          | Over                                                                                                                                                                                                                     |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `pc_create`, `pc_close`, `pc_create_offer`, `pc_create_answer`, `pc_set_local_description`, `pc_descriptions`, `pc_set_ice_servers`, `pc_get_stats`, `pc_selected_pair`, `pc_ice_selected_pair`, `pc_create_data_channel`, `pc_next_events` | `Engine.pc*`, events from the drain                                                                                                                                                                                      |
+| `pc_set_remote_description`, `pc_add_ice_candidate`                                                                                                                                                                                         | `Engine.pc*`: a negative result throws; an operation id returns a Promise settled by the connection's `opdone` event (InvalidStateError if the connection closes first); the shared factory doesn't await it yet (below) |
+| `dc_send`, `dc_close`, `dc_id`, `dc_set_low_threshold`                                                                                                                                                                                      | `Engine.dc*`                                                                                                                                                                                                             |
+| `generate_certificate`, `certificate_to_pem`, `certificate_from_pem`, `certificate_drop`                                                                                                                                                    | `Engine.*Certificate*`                                                                                                                                                                                                   |
+| `capabilities`, `fake_media_devices`, `set_log_level`                                                                                                                                                                                       | `Engine.*`                                                                                                                                                                                                               |
+| `network_addresses`, `network_tcp_addresses`, `network_close`                                                                                                                                                                               | `Engine.network*`                                                                                                                                                                                                        |
+| `network_create`                                                                                                                                                                                                                            | NotSupportedError for now: `Engine.networkCreate` is asynchronous and the factory's `createNetwork` synchronous; the transport's `createNetwork()` is ready for a factory that awaits it                                 |
+| `pc_set_negotiation_options`                                                                                                                                                                                                                | the defaults only (`negotiate`, `false`)                                                                                                                                                                                 |
+| `pc_transceivers`                                                                                                                                                                                                                           | `[]` (no media yet)                                                                                                                                                                                                      |
 
 ## What doesn't yet (NotSupportedError)
 
@@ -117,9 +118,30 @@ to a new address, as `gaterequest` events on handle 0:
    exception, is a refusal. A request the shim never answers is refused by the
    engine after 10 s.
 
-With rtci-host's asynchronous gate the engine waits for the answer (nothing is
-sent or bound before it); with the synchronous one of rtci-host 0.1 the first
-ask for an address was refused and the answer served the next try.
+The engine waits for the answer: nothing is bound, resolved or sent to an
+address before an allow, and its answers are remembered for every connection of
+the engine. The shim keeps no cache of its own: `Deno.permissions` is the source
+(it remembers a prompt's outcome itself, and a `revoke()` takes effect for the
+next question). A late or duplicate answer (`-9`) is ignored.
+
+ICE servers: rtci-ffi asks about a server only when a connection first uses it
+(a refusal is an `icecandidateerror`), so the transport asks about each server
+URL itself before `pcCreate` / `pcSetIceServers`, and throws `NotCapable` as the
+built-in constructor and `setConfiguration()` do.
+
+## Waiting on the shared factories
+
+The vendored factories (fork `26cd7de029`) call `pc_set_remote_description`,
+`pc_add_ice_candidate` and `network_create` synchronously, as front end A's ops
+were. Over rtci-ffi's asynchronous gate:
+
+- `setRemoteDescription()` / `addIceCandidate()` resolve when the engine has
+  taken the call, not when its `opdone` arrives, and an `opdone` error (a
+  refused candidate, `NotCapable`) doesn't reach the caller. The transport
+  returns the Promise (already marked handled), so the factories need only
+  `await` it: one line each in `01_webrtc.js` on the fork, then a re-sync.
+- `Deno.webrtc.createNetwork()` must become asynchronous in the factory (or get
+  an awaiting entry point) to use `createNetwork()`.
 
 ## Tests
 
