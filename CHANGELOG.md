@@ -7,6 +7,22 @@ may break).
 
 ## [Unreleased]
 
+### rtci-ffi (unpublished)
+
+#### Changed
+
+- The gate is rtci-host's `AskGate`: the engine waits for the shim's
+  `gateAnswer` (10 s, then a refusal) instead of refusing an address the
+  shim hasn't answered yet. The `gaterequest` event keeps its shape.
+- `pcCreate` fails with InvalidStateError before `gateAttach()`, and no
+  longer asks for the ICE servers itself (the engine asks when it uses them;
+  a refusal is an `icecandidateerror`). `pcSetIceServers` likewise.
+- `pcSetRemoteDescription` and `pcAddIceCandidate` return an operation id;
+  the outcome is the connection's `opdone` event.
+- `networkCreate` is asynchronous: a Promise of `{"network": handle}` or
+  `{"error": code, "message"}`, its binds waiting for the gate.
+- `gateAttach` returns 0 or an error code.
+
 ### 0.1.0
 
 First release, tested with `rtci` 0.2.

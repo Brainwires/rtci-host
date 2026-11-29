@@ -5,11 +5,14 @@
 //! running a current-thread tokio runtime inside a `LocalSet`. JavaScript's
 //! thread posts commands (closures over a [`State`]) and blocks on each
 //! reply; the engine thread never blocks on JavaScript (events and gate
-//! questions go out through the queue), so a reply always comes.
+//! questions go out through the queue, and what waits for a gate answer
+//! waits in a task), so a reply always comes.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::rc::Rc;
+use std::rc::Weak;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -29,7 +32,6 @@ use crate::error::FfiResult;
 use crate::events::EventQueue;
 use crate::events::Record;
 use crate::gate::FfiGate;
-use crate::gate::GateState;
 
 /// A resource of the engine, by handle.
 pub enum Resource {
@@ -42,20 +44,35 @@ pub enum Resource {
 pub struct State {
   next: u32,
   resources: HashMap<u32, Resource>,
-  pub gate: Rc<FfiGate>,
+  pub gate: FfiGate,
   pub io: Rc<dyn NetIo>,
   pub events: Arc<EventQueue>,
+  /// This state, for tasks that finish a call later (`network_create`):
+  /// they borrow it between jobs, never during one.
+  this: Weak<RefCell<State>>,
+  /// The engine is shutting down: a resource a task finishes now is closed
+  /// rather than kept.
+  pub closing: bool,
 }
 
 impl State {
-  fn new(events: Arc<EventQueue>, gate: Arc<GateState>) -> Self {
+  /// On the engine thread, inside its `LocalSet` (the gate spawns its
+  /// forwarding task).
+  fn new(events: Arc<EventQueue>) -> Self {
     Self {
       next: 0,
       resources: HashMap::new(),
-      gate: Rc::new(FfiGate::new(gate, events.clone())),
+      gate: FfiGate::new(events.clone()),
       io: Rc::new(PlainNetIo),
       events,
+      this: Weak::new(),
+      closing: false,
     }
+  }
+
+  /// A handle on this state for a task (see [`State::this`]).
+  pub fn shared(&self) -> Weak<RefCell<State>> {
+    self.this.clone()
   }
 
   /// Keeps `resource` under a new handle (never 0, the engine's own).
@@ -164,14 +181,13 @@ impl EngineThread {
   pub fn spawn(
     engine_id: u32,
     events: Arc<EventQueue>,
-    gate: Arc<GateState>,
     poisoned: Arc<AtomicBool>,
   ) -> std::io::Result<Self> {
     let (tx, rx) = mpsc::unbounded_channel();
     let flag = poisoned.clone();
     let thread = std::thread::Builder::new()
       .name(format!("rtci-ffi-engine-{engine_id}"))
-      .spawn(move || run(rx, events, gate, flag))?;
+      .spawn(move || run(rx, events, flag))?;
     Ok(Self {
       tx,
       thread: Some(thread),
@@ -247,7 +263,6 @@ impl Drop for EngineThread {
 fn run(
   mut rx: mpsc::UnboundedReceiver<Command>,
   events: Arc<EventQueue>,
-  gate: Arc<GateState>,
   poisoned: Arc<AtomicBool>,
 ) {
   let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -263,26 +278,33 @@ fn run(
   };
   let local = tokio::task::LocalSet::new();
   local.block_on(&runtime, async move {
-    let mut state = State::new(events, gate.clone());
+    let state = Rc::new(RefCell::new(State::new(events)));
+    state.borrow_mut().this = Rc::downgrade(&state);
     while let Some(command) = rx.recv().await {
       match command {
         Command::Run(job) => {
-          let ran =
-            std::panic::catch_unwind(AssertUnwindSafe(|| job(&mut state)));
+          let ran = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            job(&mut state.borrow_mut())
+          }));
           if ran.is_err() {
             // Peers report `failed` and close, as the built-in front end's
             // panic boundary does; every later call is `POISONED`.
             poisoned.store(true, Ordering::Release);
             let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
-              state.close_all();
+              state.borrow_mut().close_all();
             }));
           }
         }
         Command::Shutdown => break,
       }
     }
-    gate.close();
-    let _ = std::panic::catch_unwind(AssertUnwindSafe(|| state.close_all()));
+    // Everything still asking is refused (and nothing new is asked).
+    let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+      let mut state = state.borrow_mut();
+      state.closing = true;
+      state.gate.detach();
+      state.close_all();
+    }));
     // Let the drivers and pumps see the close (a graceful close sends DTLS
     // close_notify / SCTP ABORT from their tasks).
     for _ in 0..8 {

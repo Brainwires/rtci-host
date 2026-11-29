@@ -1,377 +1,183 @@
 // Copyright 2026 Brainwires. MIT OR Apache-2.0.
 
-//! `FfiGate`: the engine's [`NetGate`] over FFI. Every question goes to the
-//! shim as a `gaterequest` event (engine handle 0) and comes back through
-//! `Engine::gate_answer`; the engine thread never waits on JavaScript.
+//! `FfiGate`: the engine's [`NetGate`], rtci-host's [`AskGate`] with its
+//! questions forwarded to the shim as `gaterequest` events (engine handle
+//! 0) and its answers coming back through `Engine::gate_answer`.
 //!
-//! - Before `gate_attach()`, everything is refused at once ("no permission
-//!   gate registered"): deny by default, also for a script that loads the
-//!   library without the shim.
-//! - After it, a known answer is used (answers are cached per address, as
-//!   the built-in front end's checks are idempotent), and an unknown one is
-//!   asked: one `gaterequest` per address while it is pending.
+//! - Before `gate_attach()`, everything is refused at once
+//!   ([`NOT_ATTACHED`]): deny by default, also for a script that loads the
+//!   library without the shim. A refusal a connection got this way is kept
+//!   for its life, which is why `pc_create` refuses to run before it.
+//! - After it, a known answer is used (the gate remembers answers for every
+//!   connection of the engine), and an unknown one is asked: the engine
+//!   waits for the answer (no socket, name lookup or datagram before an
+//!   allow), and an answer that doesn't come within the gate's timeout
+//!   (10 s) is a refusal.
 //!
-//! rtci-host 0.1 (H1) asks synchronously only (`decide`): an unknown answer
-//! is a refusal now, and the answer the shim sends serves the next attempt.
-//! The asynchronous path (`ask`) is already implemented: it resolves on the
-//! shim's answer, and to a refusal after [`ANSWER_TIMEOUT`], when the engine
-//! closes, or when the request is dropped. Moving to H2's awaited gate is
-//! then a change of the trait impl's signatures only (see the crate docs).
+//! Everything here lives on the engine thread (`AskGate` is `Rc`); the
+//! notifier `AskGate` runs only wakes the forwarding task, which moves the
+//! queued requests into the event queue.
 
-use std::collections::HashMap;
-use std::net::IpAddr;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::MutexGuard;
-use std::time::Duration;
-use std::time::Instant;
 
-use rtci_host::Direction;
-use rtci_host::Host;
-use rtci_host::LocalBoxFuture;
+use rtci_host::AskGate;
+use rtci_host::GateRequest;
 use rtci_host::NetGate;
-use rtci_host::Proto;
-use rtci_host::Reach;
-use rtci_host::ReachKind;
 use rtci_host::Verdict;
-use serde::Serialize;
-use tokio::sync::oneshot;
+use tokio::sync::Notify;
 
 use crate::events::ENGINE_HANDLE;
 use crate::events::EventQueue;
 use crate::events::Record;
 
-/// How long a question waits for the shim before it is a refusal.
-pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
-/// The most answers kept (the cache is emptied when it fills).
-const MAX_ANSWERS: usize = 4096;
+/// The refusal for every question asked before `gate_attach()`.
+pub const NOT_ATTACHED: &str = rtci_host::NO_GATE_REGISTERED;
 
-pub const NOT_ATTACHED: &str = "no permission gate registered";
+/// The most asked questions whose text is kept for a refusal's message
+/// (the oldest go first: a ticket that timed out is never answered).
+const MAX_ASKED: usize = 4096;
 
-/// What an answer is for: the address and direction (the permission
-/// descriptor), not why the engine asks.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum Key {
-  Reach {
-    dir: Direction,
-    host: Host,
-    port: Option<u16>,
-    resolved_from: Option<String>,
-  },
-  Interfaces,
-}
-
-impl Key {
-  fn of(reach: &Reach) -> Self {
-    Key::Reach {
-      dir: reach.dir,
-      host: reach.host.clone(),
-      port: reach.port,
-      resolved_from: reach.resolved_from.clone(),
-    }
-  }
-}
-
-/// The `gaterequest` event.
-#[derive(Serialize, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct GateRequest {
-  #[serde(rename = "type")]
-  typ: &'static str,
-  pub ticket: u32,
-  /// `iceServer`, `iceServerResolved`, `remoteCandidate`, `sendTo`,
-  /// `tcpDial`, `bind`, `mdns` or `interfaces`.
-  pub kind: &'static str,
-  /// `connect` or `listen` (`null` for `interfaces`).
-  pub dir: Option<&'static str>,
-  /// `udp`, `tcp` or `tls` (`null` for `interfaces`).
-  pub proto: Option<&'static str>,
-  /// A host name or IP (no brackets), `null` for `interfaces`.
-  pub host: Option<String>,
-  pub port: Option<u16>,
-  pub resolved_from: Option<String>,
-}
-
-fn kind_name(kind: ReachKind) -> &'static str {
-  match kind {
-    ReachKind::IceServer => "iceServer",
-    ReachKind::IceServerResolved => "iceServerResolved",
-    ReachKind::RemoteCandidate => "remoteCandidate",
-    ReachKind::SendTo => "sendTo",
-    ReachKind::TcpDial => "tcpDial",
-    ReachKind::Bind => "bind",
-    ReachKind::Mdns => "mdns",
-    _ => "other",
-  }
-}
-
-fn request(ticket: u32, reach: Option<&Reach>) -> GateRequest {
-  match reach {
-    Some(reach) => GateRequest {
-      typ: "gaterequest",
-      ticket,
-      kind: kind_name(reach.kind),
-      dir: Some(match reach.dir {
-        Direction::Connect => "connect",
-        Direction::Listen => "listen",
-      }),
-      proto: Some(match reach.proto {
-        Proto::Udp => "udp",
-        Proto::Tcp => "tcp",
-        Proto::Tls => "tls",
-      }),
-      host: Some(match &reach.host {
-        Host::Name(name) => name.clone(),
-        Host::Ip(IpAddr::V4(ip)) => ip.to_string(),
-        Host::Ip(IpAddr::V6(ip)) => ip.to_string(),
-      }),
-      port: reach.port,
-      resolved_from: reach.resolved_from.clone(),
-    },
-    None => GateRequest {
-      typ: "gaterequest",
-      ticket,
-      kind: "interfaces",
-      dir: None,
-      proto: None,
-      host: None,
-      port: None,
-      resolved_from: None,
-    },
-  }
-}
-
-struct Pending {
-  key: Key,
-  asked: Instant,
-  /// `ask()` callers waiting for the answer.
-  waiters: Vec<oneshot::Sender<Verdict>>,
-}
-
-#[derive(Default)]
-struct Inner {
-  attached: bool,
-  closed: bool,
-  next_ticket: u32,
-  pending: HashMap<u32, Pending>,
-  by_key: HashMap<Key, u32>,
-  answers: HashMap<Key, Verdict>,
-  /// Tests: answers every question at once (H1's synchronous gate can't
-  /// wait for a shim). `None` for `interfaces`.
-  #[cfg(test)]
-  policy: Option<fn(Option<&Reach>) -> bool>,
-}
-
-/// The gate's state, shared by the engine thread (questions) and
-/// JavaScript's thread (`gate_attach`, `gate_answer`).
-#[derive(Default)]
-pub struct GateState {
-  inner: Mutex<Inner>,
-}
-
-impl GateState {
-  pub fn new() -> Arc<Self> {
-    Arc::default()
-  }
-
-  fn lock(&self) -> MutexGuard<'_, Inner> {
-    self.inner.lock().unwrap_or_else(|e| e.into_inner())
-  }
-
-  /// The shim is ready to answer.
-  pub fn attach(&self) {
-    self.lock().attached = true;
-  }
-
-  /// Tests: attaches with a policy answering every question at once.
-  #[cfg(test)]
-  pub fn attach_with_policy(&self, policy: fn(Option<&Reach>) -> bool) {
-    let mut inner = self.lock();
-    inner.attached = true;
-    inner.policy = Some(policy);
-  }
-
-  pub fn is_attached(&self) -> bool {
-    self.lock().attached
-  }
-
-  /// The shim's answer to `ticket`; `false` for an unknown (answered,
-  /// expired) ticket.
-  pub fn answer(&self, ticket: u32, allow: bool, message: &str) -> bool {
-    let mut inner = self.lock();
-    let Some(pending) = inner.pending.remove(&ticket) else {
-      return false;
-    };
-    inner.by_key.remove(&pending.key);
-    let verdict = if allow {
-      Verdict::Allow
-    } else if message.is_empty() {
-      Verdict::Deny(denial(&pending.key))
-    } else {
-      Verdict::Deny(format!(
-        "Permission denied ({message}): {}",
-        describe(&pending.key)
-      ))
-    };
-    if inner.answers.len() >= MAX_ANSWERS {
-      inner.answers.clear();
-    }
-    inner.answers.insert(pending.key, verdict.clone());
-    drop(inner);
-    for waiter in pending.waiters {
-      let _ = waiter.send(verdict.clone());
-    }
-    true
-  }
-
-  /// The engine closes: every question pending is refused, and no new one
-  /// is asked.
-  pub fn close(&self) {
-    let mut inner = self.lock();
-    inner.closed = true;
-    inner.by_key.clear();
-    // Dropping the senders resolves every `ask()` to a refusal.
-    inner.pending.clear();
-  }
-
-  /// A known verdict, or `None` after asking the shim (once per key while
-  /// pending). `waiter` joins the question's waiters.
-  fn lookup(
-    &self,
-    key: Key,
-    reach: Option<&Reach>,
-    events: &EventQueue,
-    waiter: Option<oneshot::Sender<Verdict>>,
-  ) -> Option<Verdict> {
-    let mut inner = self.lock();
-    if !inner.attached || inner.closed {
-      return Some(Verdict::Deny(NOT_ATTACHED.to_string()));
-    }
-    if let Some(verdict) = inner.answers.get(&key) {
-      return Some(verdict.clone());
-    }
-    #[cfg(test)]
-    if let Some(policy) = inner.policy {
-      return Some(if policy(reach) {
-        Verdict::Allow
-      } else {
-        Verdict::Deny(denial(&key))
-      });
-    }
-    // Questions the shim left unanswered for too long may be asked again.
-    let now = Instant::now();
-    let expired: Vec<u32> = inner
-      .pending
-      .iter()
-      .filter(|(_, p)| now.duration_since(p.asked) >= ANSWER_TIMEOUT)
-      .map(|(t, _)| *t)
-      .collect();
-    for ticket in expired {
-      if let Some(p) = inner.pending.remove(&ticket) {
-        inner.by_key.remove(&p.key);
-      }
-    }
-    if let Some(ticket) = inner.by_key.get(&key).copied() {
-      if let (Some(waiter), Some(p)) = (waiter, inner.pending.get_mut(&ticket))
-      {
-        p.waiters.push(waiter);
-      }
-      return None;
-    }
-    inner.next_ticket = inner.next_ticket.wrapping_add(1).max(1);
-    let ticket = inner.next_ticket;
-    inner.by_key.insert(key.clone(), ticket);
-    inner.pending.insert(
-      ticket,
-      Pending {
-        key,
-        asked: now,
-        waiters: waiter.into_iter().collect(),
-      },
-    );
-    drop(inner);
-    events.push(Record::json(ENGINE_HANDLE, &request(ticket, reach)));
-    None
-  }
-
-  /// Asynchronously: the verdict once the shim answers, a refusal after
-  /// [`ANSWER_TIMEOUT`] or when the question is dropped (engine closed).
-  fn ask_key(
-    &self,
-    key: Key,
-    reach: Option<&Reach>,
-    events: &EventQueue,
-  ) -> LocalBoxFuture<'static, Verdict> {
-    let (tx, rx) = oneshot::channel();
-    let denied = denial(&key);
-    match self.lookup(key, reach, events, Some(tx)) {
-      Some(verdict) => Box::pin(std::future::ready(verdict)),
-      None => Box::pin(async move {
-        match tokio::time::timeout(ANSWER_TIMEOUT, rx).await {
-          Ok(Ok(verdict)) => verdict,
-          _ => Verdict::Deny(denied),
-        }
-      }),
-    }
-  }
-}
-
-fn describe(key: &Key) -> String {
-  match key {
-    Key::Reach {
-      host: Host::Ip(IpAddr::V6(ip)),
-      port: Some(port),
-      ..
-    } => format!("[{ip}]:{port}"),
-    Key::Reach {
-      host,
-      port: Some(port),
-      ..
-    } => format!("{host}:{port}"),
-    Key::Reach { host, .. } => host.to_string(),
-    Key::Interfaces => "networkInterfaces".to_string(),
-  }
-}
-
-fn denial(key: &Key) -> String {
-  match key {
-    Key::Interfaces => {
-      "Requires sys access to \"networkInterfaces\"".to_string()
-    }
-    key => format!("Requires net access to \"{}\"", describe(key)),
-  }
-}
-
-/// The engine's gate: [`GateState`] plus the queue its questions go to.
+/// The engine's gate and the forwarding of its requests.
 pub struct FfiGate {
-  state: Arc<GateState>,
-  events: Arc<EventQueue>,
+  gate: AskGate,
+  /// What each forwarded ticket asks, for a refusal's message.
+  asked: Rc<RefCell<BTreeMap<u32, String>>>,
 }
 
 impl FfiGate {
-  pub fn new(state: Arc<GateState>, events: Arc<EventQueue>) -> Self {
-    Self { state, events }
+  /// A detached gate whose requests go to `events` as `gaterequest`
+  /// records on handle 0. Spawns the forwarding task: call it on the engine
+  /// thread, inside its `LocalSet`.
+  pub fn new(events: Arc<EventQueue>) -> Self {
+    let gate = AskGate::new();
+    let asked = Rc::new(RefCell::new(BTreeMap::new()));
+    let wake = Rc::new(Notify::new());
+    // Runs on the engine thread, possibly while engine state is borrowed:
+    // it only wakes the task (a permit is kept if the task isn't waiting).
+    let notify = wake.clone();
+    gate.set_notify(move || notify.notify_one());
+    let source = gate.clone();
+    let texts = asked.clone();
+    tokio::task::spawn_local(async move {
+      loop {
+        wake.notified().await;
+        for request in source.take_requests() {
+          {
+            let mut texts = texts.borrow_mut();
+            texts.insert(request.ticket, describe(&request));
+            while texts.len() > MAX_ASKED {
+              texts.pop_first();
+            }
+          }
+          events.push(Record::json(ENGINE_HANDLE, &request));
+        }
+      }
+    });
+    Self { gate, asked }
+  }
+
+  /// The shim answers requests from now on.
+  pub fn attach(&self) {
+    self.gate.attach();
+  }
+
+  pub fn is_attached(&self) -> bool {
+    self.gate.is_attached()
+  }
+
+  /// The shim's answer to `ticket`: allowed, or refused with `message`
+  /// (the permission state, for the error text). `false` when nothing waits
+  /// for it (an unknown ticket, answered already, timed out, or its
+  /// connection closed).
+  pub fn answer(&self, ticket: u32, allow: bool, message: &str) -> bool {
+    let what = self.asked.borrow_mut().remove(&ticket);
+    let verdict = match (allow, what) {
+      (true, _) => Verdict::Allow,
+      (false, Some(what)) => Verdict::Deny(denial(&what, message)),
+      (false, None) => Verdict::Deny(denial("an unknown address", message)),
+    };
+    self.gate.answer(ticket, verdict)
+  }
+
+  /// How long a question waits for the shim (tests shorten it).
+  #[cfg(test)]
+  pub fn set_timeout(&self, timeout: std::time::Duration) {
+    self.gate.set_timeout(timeout);
+  }
+
+  /// The engine closes: everything pending is refused.
+  pub fn detach(&self) {
+    self.gate.detach();
+    self.asked.borrow_mut().clear();
+  }
+
+  /// The gate every connection and network gets.
+  pub fn net_gate(&self) -> Rc<dyn NetGate> {
+    Rc::new(self.gate.clone())
   }
 }
 
-impl NetGate for FfiGate {
-  fn decide(&self, reach: &Reach) -> Option<Verdict> {
-    self
-      .state
-      .lookup(Key::of(reach), Some(reach), &self.events, None)
+/// What a request asks for, as Deno's permission messages name it
+/// (`host:port`, `[v6]:port`, a bare host for a bind, `networkInterfaces`).
+fn describe(request: &GateRequest) -> String {
+  match (&request.host, request.port) {
+    (None, _) => "networkInterfaces".to_string(),
+    (Some(host), Some(port)) if host.contains(':') => {
+      format!("[{host}]:{port}")
+    }
+    (Some(host), Some(port)) => format!("{host}:{port}"),
+    (Some(host), None) => host.clone(),
+  }
+}
+
+/// A refusal's message: Deno's `Requires ... access` text, or the shim's
+/// permission state when it gave one.
+fn denial(what: &str, message: &str) -> String {
+  if !message.is_empty() {
+    format!("Permission denied ({message}): {what}")
+  } else if what == "networkInterfaces" {
+    "Requires sys access to \"networkInterfaces\"".to_string()
+  } else {
+    format!("Requires net access to \"{what}\"")
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn request(host: Option<&str>, port: Option<u16>) -> GateRequest {
+    GateRequest {
+      ticket: 1,
+      kind: "remoteCandidate",
+      dir: Some("connect"),
+      proto: Some("udp"),
+      host: host.map(str::to_string),
+      port,
+      resolved_from: None,
+      reach: None,
+    }
   }
 
-  fn ask(&self, reach: Reach) -> LocalBoxFuture<'static, Verdict> {
-    self
-      .state
-      .ask_key(Key::of(&reach), Some(&reach), &self.events)
-  }
-
-  fn interfaces(&self) -> Option<Verdict> {
-    self.state.lookup(Key::Interfaces, None, &self.events, None)
-  }
-
-  fn ask_interfaces(&self) -> LocalBoxFuture<'static, Verdict> {
-    self.state.ask_key(Key::Interfaces, None, &self.events)
+  #[test]
+  fn describes_requests_as_deno_names_them() {
+    assert_eq!(
+      describe(&request(Some("192.0.2.1"), Some(5))),
+      "192.0.2.1:5"
+    );
+    assert_eq!(describe(&request(Some("::1"), Some(5))), "[::1]:5");
+    assert_eq!(describe(&request(Some("10.0.0.1"), None)), "10.0.0.1");
+    assert_eq!(describe(&request(None, None)), "networkInterfaces");
+    assert_eq!(
+      denial("networkInterfaces", ""),
+      "Requires sys access to \"networkInterfaces\""
+    );
+    assert_eq!(
+      denial("192.0.2.1:5", "denied"),
+      "Permission denied (denied): 192.0.2.1:5"
+    );
   }
 }

@@ -69,7 +69,7 @@ export const { symbols } = Deno.dlopen(__dodo_lib, {
   },
   __dodo_rtci_ffi_Engine_gate_attach: {
     parameters: ["pointer"],
-    result: "void",
+    result: "i32",
   },
   __dodo_rtci_ffi_Engine_generate_certificate: {
     parameters: ["pointer", "buffer", "f64"],
@@ -99,7 +99,8 @@ export const { symbols } = Deno.dlopen(__dodo_lib, {
   },
   __dodo_rtci_ffi_Engine_network_create: {
     parameters: ["pointer", "buffer"],
-    result: "i32",
+    result: "pointer",
+    nonblocking: true,
   },
   __dodo_rtci_ffi_Engine_network_tcp_addresses: {
     parameters: ["pointer", "u32"],
@@ -316,9 +317,10 @@ export class Engine extends RustPrototype<Engine> {
     );
     return out! as number;
   }
-  gateAttach() {
+  gateAttach(): number {
     using borrow = __dodo_borrow(this);
-    symbols.__dodo_rtci_ffi_Engine_gate_attach(borrow.ptr);
+    const out = symbols.__dodo_rtci_ffi_Engine_gate_attach(borrow.ptr);
+    return out! as number;
   }
   async generateCertificate(arg_0: string, arg_1: number): Promise<string> {
     using borrow = await __dodo_borrow_async(this);
@@ -369,13 +371,20 @@ export class Engine extends RustPrototype<Engine> {
     const out = symbols.__dodo_rtci_ffi_Engine_network_close(borrow.ptr, arg_0);
     return out! as number;
   }
-  networkCreate(arg_0: string): number {
-    using borrow = __dodo_borrow(this);
-    const out = symbols.__dodo_rtci_ffi_Engine_network_create(
-      borrow.ptr,
-      __dodo_encode_str(arg_0),
-    );
-    return out! as number;
+  async networkCreate(arg_0: string): Promise<string> {
+    using borrow = await __dodo_borrow_async(this);
+    const pin_0 = __dodo_encode_str(arg_0);
+    const pinned = [pin_0, arg_0];
+    __dodo_pinned.add(pinned);
+    try {
+      const out = await symbols.__dodo_rtci_ffi_Engine_network_create(
+        borrow.ptr,
+        pin_0,
+      );
+      return __dodo_decode_str(out);
+    } finally {
+      __dodo_pinned.delete(pinned);
+    }
   }
   networkTcpAddresses(arg_0: number): string {
     using borrow = __dodo_borrow(this);

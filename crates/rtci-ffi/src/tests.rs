@@ -1,8 +1,10 @@
 // Copyright 2026 Brainwires. MIT OR Apache-2.0.
 
 //! Unit tests: the engine thread, the event queue and its waker, the gate,
-//! the error mapping. None opens a socket (the gate is never attached, or
-//! refuses), except `loopback_data_channel`, which is `#[ignore]`d.
+//! the error mapping. None opens a socket (the gate is not attached,
+//! refuses, or allows only a remote address, which nothing sends to without
+//! a local candidate), except `loopback_data_channel`, which is
+//! `#[ignore]`d.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -14,11 +16,6 @@ use dodo_bindgen::JsSlice;
 use dodo_bindgen::JsStr;
 use dodo_bindgen::JsString;
 use rtci_host::ErrorKind;
-use rtci_host::NetGate;
-use rtci_host::Proto;
-use rtci_host::Reach;
-use rtci_host::ReachKind;
-use rtci_host::Verdict;
 use serde_json::Value;
 
 use crate::Engine;
@@ -27,8 +24,6 @@ use crate::error::FfiError;
 use crate::events::EventQueue;
 use crate::events::Record;
 use crate::events::decode;
-use crate::gate::FfiGate;
-use crate::gate::GateState;
 use crate::gate::NOT_ATTACHED;
 
 fn engine() -> Engine {
@@ -244,103 +239,256 @@ fn wait_returns_on_a_record_or_the_timeout() {
 
 // --- Gate --------------------------------------------------------------------
 
-fn reach() -> Reach {
-  Reach::connect(
-    ReachKind::RemoteCandidate,
-    Proto::Udp,
-    "192.0.2.7:4000".parse().unwrap(),
-  )
+/// Events taken from the engine but not looked at yet.
+#[derive(Default)]
+struct Events(Vec<(u32, Value)>);
+
+impl Events {
+  /// The first event (oldest first) `want` matches, waiting up to
+  /// `timeout` for it; the others stay for later calls.
+  fn next(
+    &mut self,
+    engine: &Engine,
+    timeout: Duration,
+    want: impl Fn(u32, &Value) -> bool,
+  ) -> Option<(u32, Value)> {
+    let deadline = Instant::now() + timeout;
+    loop {
+      if let Some(i) = self.0.iter().position(|(h, e)| want(*h, e)) {
+        return Some(self.0.remove(i));
+      }
+      if Instant::now() >= deadline {
+        return None;
+      }
+      engine.wait(50);
+      for record in decode(&engine.drain(0).0) {
+        let event = serde_json::from_slice(&record.json).unwrap_or(Value::Null);
+        self.0.push((record.handle, event));
+      }
+    }
+  }
+
+  /// The next `gaterequest` of `kind` (handle 0). The interface-list
+  /// questions met meanwhile (every connection asks one) are refused.
+  fn request(&mut self, engine: &Engine, kind: &str) -> Value {
+    loop {
+      let (_, request) = self
+        .next(engine, Duration::from_secs(5), |h, e| {
+          h == 0
+            && e["type"] == "gaterequest"
+            && (e["kind"] == kind || e["kind"] == "interfaces")
+        })
+        .unwrap_or_else(|| panic!("no {kind} gaterequest"));
+      if request["kind"] == kind {
+        return request;
+      }
+      assert_eq!(engine.gate_answer(ticket(&request), false, JsStr("")), 0);
+    }
+  }
+
+  /// Connection `pc`'s `opdone` for operation `op`.
+  fn opdone(&mut self, engine: &Engine, pc: u32, op: i32) -> Value {
+    self
+      .next(engine, Duration::from_secs(5), |h, e| {
+        h == pc && e["type"] == "opdone" && e["op"] == op
+      })
+      .unwrap_or_else(|| panic!("no opdone for operation {op}"))
+      .1
+  }
 }
 
-#[test]
-fn gate_refuses_everything_before_attach() {
-  let events = EventQueue::new(905);
-  let gate = FfiGate::new(GateState::new(), events.clone());
-  assert_eq!(
-    gate.decide(&reach()),
-    Some(Verdict::Deny(NOT_ATTACHED.into()))
+fn ticket(request: &Value) -> u32 {
+  request["ticket"].as_u64().unwrap() as u32
+}
+
+/// The engine's gate timeout, shortened.
+fn set_gate_timeout(engine: &Engine, timeout: Duration) {
+  engine
+    .thread
+    .call(move |state| {
+      state.gate.set_timeout(timeout);
+      Ok(())
+    })
+    .unwrap();
+}
+
+/// A connection with a remote offer applied, ready for `addIceCandidate`:
+/// `(pc, sdpMid)`.
+fn answerer(engine: &Engine, events: &mut Events) -> (u32, String) {
+  let offerer = engine.pc_create(JsStr(NO_SERVERS));
+  let pc = engine.pc_create(JsStr(NO_SERVERS));
+  assert!(offerer > 0 && pc > 0, "{}", engine.last_error().0);
+  let (offerer, pc) = (offerer as u32, pc as u32);
+  engine.pc_create_data_channel(
+    offerer,
+    JsStr(r#"{"label":"x","ordered":true,"protocol":"","negotiated":false}"#),
   );
-  assert_eq!(gate.interfaces(), Some(Verdict::Deny(NOT_ATTACHED.into())));
-  assert_eq!(events.len(), 0, "nothing is asked of a missing shim");
+  let offer = engine.pc_create_offer(offerer, false).0;
+  let mid = offer
+    .lines()
+    .find_map(|l| l.strip_prefix("a=mid:"))
+    .expect("the offer has a mid")
+    .trim()
+    .to_string();
+  let op = engine.pc_set_remote_description(pc, JsStr("offer"), JsStr(&offer));
+  assert!(op > 0, "{}", engine.last_error().0);
+  let done = events.opdone(engine, pc, op);
+  assert_eq!(done.get("error"), None, "{done}");
+  (pc, mid)
+}
+
+fn candidate(mid: &str) -> String {
+  serde_json::json!({
+    "candidate": "candidate:1 1 udp 2130706431 192.0.2.7 4000 typ host",
+    "sdpMid": mid,
+  })
+  .to_string()
 }
 
 #[test]
-fn gate_asks_once_and_caches_the_answer() {
-  let events = EventQueue::new(906);
-  let state = GateState::new();
-  state.attach();
-  let gate = FfiGate::new(state.clone(), events.clone());
-  assert_eq!(gate.decide(&reach()), None);
-  assert_eq!(gate.decide(&reach()), None, "still pending");
-  let records = decode(&events.drain(0));
-  assert_eq!(records.len(), 1, "one request per pending address");
-  assert_eq!(records[0].handle, 0);
-  let request: Value = serde_json::from_slice(&records[0].json).unwrap();
-  assert_eq!(request["type"], "gaterequest");
-  assert_eq!(request["kind"], "remoteCandidate");
+fn gate_describes_its_refusals() {
+  // Before `gateAttach()`, nothing is asked and connections are refused.
+  let engine = engine();
+  assert_eq!(
+    engine.pc_create(JsStr(NO_SERVERS)),
+    error::INVALID_STATE_ERROR
+  );
+  assert!(engine.last_error().0.contains("gateAttach"));
+  let refused = json(
+    &engine
+      .network_create(JsStr(r#"{"port":0,"bindAddresses":["127.0.0.1"]}"#)),
+  );
+  assert_eq!(refused["error"], error::NOT_CAPABLE, "{refused}");
+  assert!(refused["message"].as_str().unwrap().contains(NOT_ATTACHED));
+  assert_eq!(decode(&engine.drain(0).0).len(), 0, "nothing was asked");
+}
+
+#[test]
+fn gate_request_answered_lets_the_operation_proceed() {
+  let engine = engine();
+  assert_eq!(engine.gate_attach(), 0);
+  let mut events = Events::default();
+  let (pc, mid) = answerer(&engine, &mut events);
+  let op = engine.pc_add_ice_candidate(pc, JsStr(&candidate(&mid)));
+  assert!(op > 0, "{}", engine.last_error().0);
+  let request = events.request(&engine, "remoteCandidate");
   assert_eq!(request["dir"], "connect");
   assert_eq!(request["proto"], "udp");
   assert_eq!(request["host"], "192.0.2.7");
   assert_eq!(request["port"], 4000);
   assert_eq!(request["resolvedFrom"], Value::Null);
-  let ticket = request["ticket"].as_u64().unwrap() as u32;
-  assert!(state.answer(ticket, true, "granted"));
-  assert!(!state.answer(ticket, true, "granted"), "answered already");
-  assert_eq!(gate.decide(&reach()), Some(Verdict::Allow));
-  // Another kind for the same address shares the answer.
-  let mut send = reach();
-  send.kind = ReachKind::SendTo;
-  assert_eq!(gate.decide(&send), Some(Verdict::Allow));
-  assert_eq!(events.len(), 0);
+  assert_eq!(
+    engine.gate_answer(ticket(&request), true, JsStr("granted")),
+    0
+  );
+  let done = events.opdone(&engine, pc, op);
+  assert_eq!(done.get("error"), None, "{done}");
+  assert_eq!(
+    engine.gate_answer(ticket(&request), true, JsStr("granted")),
+    error::BAD_RESOURCE,
+    "answered already"
+  );
+  // The answer is remembered: the same address isn't asked again.
+  let again = engine.pc_add_ice_candidate(pc, JsStr(&candidate(&mid)));
+  assert!(again > op);
+  assert_eq!(events.opdone(&engine, pc, again).get("error"), None);
+  assert!(
+    events
+      .next(&engine, Duration::from_millis(100), |h, e| h == 0
+        && e["kind"] == "remoteCandidate")
+      .is_none()
+  );
+  assert_eq!(engine.pc_close(pc), 0);
 }
 
 #[test]
-fn gate_denial_carries_the_state() {
-  let events = EventQueue::new(907);
-  let state = GateState::new();
-  state.attach();
-  let gate = FfiGate::new(state.clone(), events.clone());
-  assert_eq!(gate.interfaces(), None);
-  let request: Value =
-    serde_json::from_slice(&decode(&events.drain(0))[0].json).unwrap();
-  assert_eq!(request["kind"], "interfaces");
-  assert_eq!(request["host"], Value::Null);
-  let ticket = request["ticket"].as_u64().unwrap() as u32;
-  assert!(state.answer(ticket, false, "denied"));
-  match gate.interfaces() {
-    Some(Verdict::Deny(m)) => assert!(m.contains("denied"), "{m}"),
-    other => panic!("{other:?}"),
-  }
+fn gate_denial_fails_the_operation_with_not_capable() {
+  let engine = engine();
+  assert_eq!(engine.gate_attach(), 0);
+  let mut events = Events::default();
+  let (pc, mid) = answerer(&engine, &mut events);
+  let op = engine.pc_add_ice_candidate(pc, JsStr(&candidate(&mid)));
+  assert!(op > 0, "{}", engine.last_error().0);
+  let request = events.request(&engine, "remoteCandidate");
+  assert_eq!(
+    engine.gate_answer(ticket(&request), false, JsStr("denied")),
+    0
+  );
+  let done = events.opdone(&engine, pc, op);
+  assert_eq!(done["error"]["kind"], "NotCapable", "{done}");
+  let message = done["error"]["message"].as_str().unwrap();
+  assert!(message.contains("denied"), "{message}");
+  assert!(message.contains("192.0.2.7:4000"), "{message}");
+  assert_eq!(engine.pc_close(pc), 0);
 }
 
 #[test]
-fn gate_ask_resolves_on_answer_and_on_close() {
-  let rt = tokio::runtime::Builder::new_current_thread()
-    .enable_all()
-    .build()
-    .unwrap();
-  let events = EventQueue::new(908);
-  let state = GateState::new();
-  state.attach();
-  let gate = FfiGate::new(state.clone(), events.clone());
-  rt.block_on(async {
-    let asked = gate.ask(reach());
-    let request: Value =
-      serde_json::from_slice(&decode(&events.drain(0))[0].json).unwrap();
-    let ticket = request["ticket"].as_u64().unwrap() as u32;
-    let answerer = state.clone();
-    std::thread::spawn(move || answerer.answer(ticket, true, ""))
-      .join()
+fn an_unanswered_gate_request_times_out_as_a_refusal() {
+  let engine = engine();
+  assert_eq!(engine.gate_attach(), 0);
+  set_gate_timeout(&engine, Duration::from_millis(200));
+  let mut events = Events::default();
+  let (pc, mid) = answerer(&engine, &mut events);
+  let op = engine.pc_add_ice_candidate(pc, JsStr(&candidate(&mid)));
+  assert!(op > 0, "{}", engine.last_error().0);
+  let request = events.request(&engine, "remoteCandidate");
+  let done = events.opdone(&engine, pc, op);
+  assert_eq!(done["error"]["kind"], "NotCapable", "{done}");
+  assert_eq!(
+    engine.gate_answer(ticket(&request), true, JsStr("")),
+    error::BAD_RESOURCE,
+    "no one waits for a timed-out ticket"
+  );
+  assert_eq!(engine.pc_close(pc), 0);
+}
+
+#[test]
+fn network_create_waits_for_the_gate() {
+  let engine = engine();
+  assert_eq!(engine.gate_attach(), 0);
+  std::thread::scope(|scope| {
+    let created = scope.spawn(|| {
+      engine
+        .network_create(JsStr(r#"{"port":0,"bindAddresses":["127.0.0.1"]}"#))
+    });
+    let mut events = Events::default();
+    let request = events.request(&engine, "bind");
+    assert_eq!(request["dir"], "listen");
+    assert_eq!(request["host"], "127.0.0.1");
+    assert_eq!(request["port"], Value::Null);
+    // Refused (an allow would bind a socket).
+    assert_eq!(
+      engine.gate_answer(ticket(&request), false, JsStr("denied")),
+      0
+    );
+    let created = json(&created.join().unwrap());
+    assert_eq!(created["error"], error::NOT_CAPABLE, "{created}");
+    assert!(created["message"].as_str().unwrap().contains("denied"));
+  });
+}
+
+#[test]
+fn closing_the_engine_refuses_what_is_asked() {
+  let engine = engine();
+  assert_eq!(engine.gate_attach(), 0);
+  std::thread::scope(|scope| {
+    let created = scope.spawn(|| {
+      engine
+        .network_create(JsStr(r#"{"port":0,"bindAddresses":["127.0.0.1"]}"#))
+    });
+    let mut events = Events::default();
+    events.request(&engine, "bind");
+    // What `Drop` does, without ending the borrow.
+    engine.events.stop();
+    engine
+      .thread
+      .call(|state| {
+        state.gate.detach();
+        Ok(())
+      })
       .unwrap();
-    assert_eq!(asked.await, Verdict::Allow);
-
-    let pending = gate.ask_interfaces();
-    state.close();
-    assert!(matches!(pending.await, Verdict::Deny(_)));
-    // Closed: refused at once, nothing asked.
-    events.drain(0);
-    assert!(matches!(gate.decide(&reach()), Some(Verdict::Deny(_))));
-    assert_eq!(events.len(), 0);
+    let created = json(&created.join().unwrap());
+    assert_eq!(created["error"], error::NOT_CAPABLE, "{created}");
   });
 }
 
@@ -391,20 +539,27 @@ fn unknown_handles_are_bad_resources() {
 }
 
 #[test]
-fn ice_servers_are_refused_without_a_gate() {
+fn ice_servers_are_asked_when_used() {
   let engine = engine();
   let config = r#"{"iceServers":[{"urls":["stun:stun.example.com:3478"]}],
     "iceTransportPolicy":"all"}"#;
-  assert_eq!(engine.pc_create(JsStr(config)), error::NOT_CAPABLE);
-  assert!(engine.last_error().0.contains(NOT_ATTACHED));
+  assert_eq!(engine.pc_create(JsStr(config)), error::INVALID_STATE_ERROR);
   let bad =
     r#"{"iceServers":[{"urls":["http://x"]}],"iceTransportPolicy":"all"}"#;
   assert_eq!(engine.pc_create(JsStr(bad)), error::SYNTAX_ERROR);
+  // Not asked at construction: the connection asks when it gathers.
+  assert_eq!(engine.gate_attach(), 0);
+  assert!(
+    engine.pc_create(JsStr(config)) > 0,
+    "{}",
+    engine.last_error().0
+  );
 }
 
 #[test]
 fn connection_offer_channel_and_close() {
   let engine = engine();
+  assert_eq!(engine.gate_attach(), 0);
   let pc = engine.pc_create(JsStr(NO_SERVERS));
   assert!(pc > 0, "{}", engine.last_error().0);
   let pc = pc as u32;
@@ -436,6 +591,7 @@ fn connection_offer_channel_and_close() {
 #[test]
 fn a_panic_on_the_engine_thread_poisons_the_engine() {
   let engine = engine();
+  assert_eq!(engine.gate_attach(), 0);
   let pc = engine.pc_create(JsStr(NO_SERVERS)) as u32;
   let r: Result<(), FfiError> = engine.thread.call(|_| panic!("engine bug"));
   assert_eq!(r.unwrap_err().code, error::POISONED);
@@ -451,6 +607,7 @@ fn a_panic_on_the_engine_thread_poisons_the_engine() {
 #[test]
 fn certificates_round_trip() {
   let engine = engine();
+  assert_eq!(engine.gate_attach(), 0);
   let expires = std::time::SystemTime::now()
     .duration_since(std::time::UNIX_EPOCH)
     .unwrap()
@@ -501,23 +658,24 @@ fn capabilities_as_json() {
 #[test]
 fn a_network_bind_is_refused_without_a_gate() {
   let engine = engine();
-  assert_eq!(
-    engine.network_create(JsStr(r#"{"port":0,"bindAddresses":["127.0.0.1"]}"#)),
-    error::NOT_CAPABLE
+  let refused = json(
+    &engine
+      .network_create(JsStr(r#"{"port":0,"bindAddresses":["127.0.0.1"]}"#)),
   );
-  assert_eq!(
-    engine.network_create(JsStr(r#"{"bindAddresses":["nope"]}"#)),
-    error::TYPE_ERROR
-  );
+  assert_eq!(refused["error"], error::NOT_CAPABLE, "{refused}");
+  let bad =
+    json(&engine.network_create(JsStr(r#"{"bindAddresses":["nope"]}"#)));
+  assert_eq!(bad["error"], error::TYPE_ERROR, "{bad}");
 }
 
 // --- Loopback (not run by default) -------------------------------------------
 
-fn loopback_only(reach: Option<&Reach>) -> bool {
-  reach.is_some_and(|r| match &r.host {
-    rtci_host::Host::Ip(ip) => ip.is_loopback(),
-    rtci_host::Host::Name(_) => false,
-  })
+/// The shim's part, for the loopback test: loopback addresses only.
+fn loopback_only(request: &Value) -> bool {
+  request["host"]
+    .as_str()
+    .and_then(|h| h.parse::<std::net::IpAddr>().ok())
+    .is_some_and(|ip| ip.is_loopback())
 }
 
 fn candidate_init(event: &Value) -> String {
@@ -537,7 +695,7 @@ fn candidate_init(event: &Value) -> String {
 #[ignore = "opens loopback UDP sockets"]
 fn loopback_data_channel() {
   let engine = engine();
-  engine.gate.attach_with_policy(loopback_only);
+  assert_eq!(engine.gate_attach(), 0);
   let a = engine.pc_create(JsStr(NO_SERVERS));
   let b = engine.pc_create(JsStr(NO_SERVERS));
   assert!(a > 0 && b > 0, "{}", engine.last_error().0);
@@ -552,21 +710,16 @@ fn loopback_data_channel() {
     engine.pc_set_local_description(a, JsStr("offer"), JsStr(&offer.0)),
     0
   );
-  assert_eq!(
-    engine.pc_set_remote_description(b, JsStr("offer"), JsStr(&offer.0)),
-    0,
-    "{}",
-    engine.last_error().0
-  );
+  let op = engine.pc_set_remote_description(b, JsStr("offer"), JsStr(&offer.0));
+  assert!(op > 0, "{}", engine.last_error().0);
   let answer = engine.pc_create_answer(b);
   assert_eq!(
     engine.pc_set_local_description(b, JsStr("answer"), JsStr(&answer.0)),
     0
   );
-  assert_eq!(
-    engine.pc_set_remote_description(a, JsStr("answer"), JsStr(&answer.0)),
-    0
-  );
+  let op =
+    engine.pc_set_remote_description(a, JsStr("answer"), JsStr(&answer.0));
+  assert!(op > 0, "{}", engine.last_error().0);
 
   let mut sent = false;
   let received = drain_until(&engine, Duration::from_secs(20), |record| {
@@ -575,6 +728,16 @@ fn loopback_data_channel() {
       Err(_) => return false,
     };
     match event["type"].as_str() {
+      Some("gaterequest") if record.handle == 0 => {
+        let allow = loopback_only(&event);
+        let ticket = event["ticket"].as_u64().unwrap() as u32;
+        let _ = engine.gate_answer(ticket, allow, JsStr("denied"));
+        false
+      }
+      Some("opdone") => {
+        assert_eq!(event.get("error"), None, "{event}");
+        false
+      }
       Some("icecandidate") => {
         let other = if record.handle == a { b } else { a };
         let _ =
