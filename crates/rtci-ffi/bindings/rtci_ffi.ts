@@ -256,6 +256,7 @@ export const { symbols } = Deno.dlopen(__dodo_lib, {
     parameters: ["pointer", "function"],
     result: "void",
   },
+  __dodo_rtci_ffi_Engine_shared: { parameters: ["buffer"], result: "pointer" },
   __dodo_rtci_ffi_Engine_take_result: {
     parameters: ["pointer", "buffer", "u32"],
     result: "i32",
@@ -995,6 +996,10 @@ export class Engine extends RustPrototype<Engine> {
   setWaker(arg_0: RustFnPtr<'extern "C" fn(u32)'>) {
     using borrow = __dodo_borrow(this);
     symbols.__dodo_rtci_ffi_Engine_set_waker(borrow.ptr, arg_0);
+  }
+  static shared(arg_0: string): Engine {
+    const out = symbols.__dodo_rtci_ffi_Engine_shared(__dodo_encode_str(arg_0));
+    return Reflect.construct(RustPrototype, [out!], Engine) as Engine;
   }
   takeResult(arg_0: Uint8Array<ArrayBuffer>, arg_1: number): number {
     using borrow = __dodo_borrow(this);

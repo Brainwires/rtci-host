@@ -559,9 +559,8 @@ fn ticket(request: &Value) -> u32 {
 /// The engine's gate timeout, shortened.
 fn set_gate_timeout(engine: &Engine, timeout: Duration) {
   engine
-    .thread
     .call(move |state| {
-      state.gate.set_timeout(timeout);
+      state.gate().set_timeout(timeout);
       Ok(())
     })
     .unwrap();
@@ -736,9 +735,8 @@ fn closing_the_engine_refuses_what_is_asked() {
     // What `Drop` does, without ending the borrow.
     engine.events.stop();
     engine
-      .thread
       .call(|state| {
-        state.gate.detach();
+        state.gate().detach();
         Ok(())
       })
       .unwrap();
@@ -1026,12 +1024,74 @@ fn json_and_bytes_frames_a_payload() {
   assert_eq!(&out[17..], b"\x01\x02");
 }
 
+// --- Shared engine: one thread, a sink per handle -----------------------------
+
+#[test]
+fn new_engines_have_their_own_thread() {
+  let a = engine();
+  let b = engine();
+  assert!(!std::sync::Arc::ptr_eq(&a.core, &b.core));
+}
+
+#[test]
+fn shared_handles_share_one_engine_with_their_own_sinks() {
+  let a = Engine::shared(JsStr("{}"));
+  let b = Engine::shared(JsStr("{}"));
+  assert!(!a.is_poisoned() && !b.is_poisoned());
+  assert!(std::sync::Arc::ptr_eq(&a.core, &b.core));
+  assert_ne!(a.id(), b.id(), "each handle wakes with its own id");
+  // Each handle's gate is its own: a attached, b not.
+  assert_eq!(a.gate_attach(), 0);
+  let pc = a.pc_create(JsStr(NO_SERVERS));
+  assert!(pc > 0, "{}", a.js_last_error().0);
+  let pc = pc as u32;
+  assert_eq!(b.pc_create(JsStr(NO_SERVERS)), error::INVALID_STATE_ERROR);
+  // b can't reach a's connection, nor close it.
+  assert_eq!(b.js_pc_create_offer(pc, false).0, "");
+  assert_eq!(b.last_error_code(), error::BAD_RESOURCE);
+  assert_eq!(b.pc_close(pc), 0, "unknown to b: ignored");
+  assert!(a.js_pc_create_offer(pc, false).0.starts_with("v=0"));
+  // a's connection's events go to a's queue only.
+  assert_eq!(a.pc_close(pc), 0);
+  assert!(drain_until(&a, Duration::from_secs(5), |r| {
+    r.handle == pc && r.json == b"null"
+  }));
+  assert_eq!(b.drain_size(0), 0);
+}
+
+#[test]
+fn dropping_a_shared_handle_closes_only_what_it_made() {
+  let a = Engine::shared(JsStr("{}"));
+  let b = Engine::shared(JsStr("{}"));
+  assert_eq!(a.gate_attach(), 0);
+  assert_eq!(b.gate_attach(), 0);
+  let pa = a.pc_create(JsStr(NO_SERVERS));
+  let pb = b.pc_create(JsStr(NO_SERVERS)) as u32;
+  assert!(pa > 0 && pb > 0);
+  drop(a);
+  // b and its connection carry on, on the same engine thread.
+  assert!(b.js_pc_create_offer(pb, false).0.starts_with("v=0"));
+  let pc = b.pc_create(JsStr(NO_SERVERS));
+  assert!(pc > 0, "{}", b.js_last_error().0);
+}
+
+#[test]
+fn invalid_options_fail_the_handle_not_the_shared_engine() {
+  let good = Engine::shared(JsStr("{}"));
+  let bad = Engine::shared(JsStr("{\"nope\":1}"));
+  assert!(bad.is_poisoned());
+  assert_eq!(bad.pc_create(JsStr(NO_SERVERS)), error::POISONED);
+  assert!(!good.is_poisoned());
+  assert_eq!(good.gate_attach(), 0);
+  assert!(good.pc_create(JsStr(NO_SERVERS)) > 0);
+}
+
 #[test]
 fn a_panic_on_the_engine_thread_poisons_the_engine() {
   let engine = engine();
   assert_eq!(engine.gate_attach(), 0);
   let pc = engine.pc_create(JsStr(NO_SERVERS)) as u32;
-  let r: Result<(), FfiError> = engine.thread.call(|_| panic!("engine bug"));
+  let r: Result<(), FfiError> = engine.call(|_| panic!("engine bug"));
   assert_eq!(r.unwrap_err().code, error::POISONED);
   assert!(engine.is_poisoned());
   assert_eq!(engine.js_pc_create_offer(pc, false).0, "");

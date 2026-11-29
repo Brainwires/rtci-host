@@ -32,7 +32,12 @@ export interface LibraryOptions {
 
 /** The generated module's exports the shim uses. */
 export interface RtciFfiModule {
-  Engine: new (options: string) => RawEngine;
+  Engine: {
+    /** An engine thread of its own. */
+    new (options: string): RawEngine;
+    /** A handle on the process-wide engine (shared with workers). */
+    shared(options: string): RawEngine;
+  };
   buildId(out: Uint8Array<ArrayBuffer>, cap: number): number;
 }
 

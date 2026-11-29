@@ -8,12 +8,20 @@
 //!
 //! # Threading
 //!
-//! An [`Engine`] owns two threads. The engine thread runs a current-thread
-//! tokio runtime where every connection lives (`rtci-host` is
-//! single-threaded); each call posts a command to it and blocks on the reply
-//! (a few microseconds). The notifier thread calls the JavaScript waker when
-//! events arrive. The engine thread never waits on JavaScript, so a call
-//! always gets its reply.
+//! The engine thread runs a current-thread tokio runtime where every
+//! connection lives (`rtci-host` is single-threaded); each call posts a
+//! command to it and blocks on the reply (a few microseconds). Each
+//! [`Engine`] handle has a notifier thread that calls its JavaScript waker
+//! when its events arrive. The engine thread never waits on JavaScript, so a
+//! call always gets its reply.
+//!
+//! `Engine.new` starts an engine thread of its own; `Engine.shared` hands
+//! out handles on one process-wide engine thread (the main thread and its
+//! workers). Each handle is a sink: its own event queue and waker, its own
+//! permission gate (each thread answers with its own permissions) and the
+//! resources made through it, which no other handle can reach. Disposing of
+//! a handle closes its resources; the engine thread ends with its last
+//! handle.
 //!
 //! # Results and errors
 //!
@@ -107,6 +115,7 @@ use crate::buf::OutBuf;
 use crate::engine::EngineThread;
 use crate::engine::InRecord;
 use crate::engine::Resource;
+use crate::engine::State;
 use crate::error::FfiError;
 use crate::error::FfiResult;
 use crate::error::ffi_guard;
@@ -152,76 +161,78 @@ macro_rules! ffi_out {
   };
 }
 
-/// One WebRTC engine: its threads, its connections and networks, its
-/// certificates, its event queue and its permission gate. Dispose of it
-/// (`using`, or `[Symbol.dispose]()`) to close everything and end its
-/// threads.
-#[dodo_bindgen]
-pub struct Engine {
-  id: u32,
+/// The engine thread and what every handle on it shares: the
+/// certificates, the TLS roots, the poisoned flag.
+struct Core {
   thread: EngineThread,
-  events: Arc<EventQueue>,
   poisoned: Arc<AtomicBool>,
   certificates: Mutex<CertificateStore>,
   tls: OnceLock<Result<Arc<rustls::ClientConfig>, String>>,
 }
 
-#[dodo_bindgen]
-impl Engine {
-  /// Starts an engine. `options` is JSON (`{}`, or `{ "logLevel": "warn" }`).
-  /// It can't throw: if the options are invalid or a thread can't start,
-  /// the engine is poisoned (`isPoisoned()`) and `lastError()` says why.
-  fn new(options: JsStr) -> Self {
-    let id = NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed);
-    let events = EventQueue::new(id);
+impl Core {
+  /// Starts an engine thread; a thread that can't start leaves a core that
+  /// answers every call `POISONED`, and the reason.
+  fn spawn(id: u32) -> (Arc<Core>, Option<FfiError>) {
     let poisoned = Arc::new(AtomicBool::new(false));
-    let mut failure = None;
-    let options = if options.trim().is_empty() {
-      EngineOptions::default()
-    } else {
-      parse_json::<EngineOptions>("engine options", &options).unwrap_or_else(
-        |e| {
-          failure = Some(e);
-          EngineOptions::default()
-        },
-      )
-    };
-    if let Some(level) = &options.log_level {
-      logger::install();
-      if let Err(e) = rtci_host::set_engine_log_level(level) {
-        failure.get_or_insert(e.into());
-      }
-    }
-    let thread = EngineThread::spawn(id, events.clone(), poisoned.clone());
-    let thread = match thread {
-      Ok(thread) => thread,
-      Err(e) => {
-        failure.get_or_insert(FfiError::new(
+    let (thread, failure) = match EngineThread::spawn(id, poisoned.clone()) {
+      Ok(thread) => (thread, None),
+      Err(e) => (
+        EngineThread::spawn_dead(poisoned.clone()),
+        Some(FfiError::new(
           error::POISONED,
           format!("could not start the engine thread: {e}"),
-        ));
-        // A thread handle that answers every call `POISONED`.
-        EngineThread::spawn_dead(poisoned.clone())
-      }
+        )),
+      ),
     };
-    if let Err(e) = events.spawn_notifier() {
-      failure.get_or_insert(FfiError::new(
-        error::POISONED,
-        format!("could not start the notifier thread: {e}"),
-      ));
-    }
-    if let Some(e) = failure {
-      poisoned.store(true, Ordering::Release);
-      error::set_last_error(e);
-    }
-    Self {
-      id,
+    let core = Arc::new(Core {
       thread,
-      events,
       poisoned,
       certificates: Mutex::new(CertificateStore::default()),
       tls: OnceLock::new(),
-    }
+    });
+    (core, failure)
+  }
+}
+
+/// The process-wide engine `Engine.shared` hands out, while a handle on it
+/// lives.
+static SHARED: Mutex<std::sync::Weak<Core>> =
+  Mutex::new(std::sync::Weak::new());
+
+/// A handle on a WebRTC engine: its own event queue (and waker), its own
+/// permission gate and the connections and networks made through it, on an
+/// engine thread it may share (`Engine.shared`: the main thread and its
+/// workers, one thread for the process). Dispose of it (`using`, or
+/// `[Symbol.dispose]()`) to close what it made; the engine's thread ends
+/// with its last handle.
+#[dodo_bindgen]
+pub struct Engine {
+  /// This handle's sink id (the waker's argument).
+  id: u32,
+  core: Arc<Core>,
+  events: Arc<EventQueue>,
+  /// This handle failed to start (invalid options, a notifier thread that
+  /// couldn't start): its calls answer `POISONED`.
+  failed: bool,
+}
+
+#[dodo_bindgen]
+impl Engine {
+  /// Starts an engine of its own (its own thread). `options` is JSON
+  /// (`{}`, or `{ "logLevel": "warn" }`). It can't throw: if the options
+  /// are invalid or a thread can't start, the engine is poisoned
+  /// (`isPoisoned()`) and `lastError()` says why.
+  fn new(options: JsStr) -> Self {
+    Self::start(&options, false)
+  }
+
+  /// A handle on the process-wide engine, started by the first such handle
+  /// and shared by every thread that asks (the main thread and its workers
+  /// run one engine thread). The handle has its own events, gate and
+  /// resources; `options` as `new` (the log level is process-wide anyway).
+  fn shared(options: JsStr) -> Self {
+    Self::start(&options, true)
   }
 
   /// The id the waker is called with.
@@ -229,10 +240,10 @@ impl Engine {
     self.id
   }
 
-  /// Whether the engine failed (a panic, or a thread that couldn't start):
-  /// every call then fails with `POISONED` (-10).
+  /// Whether the engine failed (a panic, or a thread that couldn't start),
+  /// or this handle did: every call then fails with `POISONED` (-10).
   fn is_poisoned(&self) -> bool {
-    self.poisoned.load(Ordering::Acquire)
+    self.failed || self.core.poisoned.load(Ordering::Acquire)
   }
 
   /// The calling thread's last error code (0 before any error).
@@ -336,8 +347,8 @@ impl Engine {
   /// it before creating connections. 0 or an error code.
   fn gate_attach(&self) -> i32 {
     ffi_guard!(self, {
-      self.thread.call(|state| {
-        state.gate.attach();
+      self.call(|state| {
+        state.gate().attach();
         Ok(0)
       })
     })
@@ -350,8 +361,8 @@ impl Engine {
   fn gate_answer(&self, ticket: u32, allow: bool, message: JsStr) -> i32 {
     let message = message.to_string();
     ffi_guard!(self, {
-      self.thread.call(move |state| {
-        if state.gate.answer(ticket, allow, &message) {
+      self.call(move |state| {
+        if state.gate().answer(ticket, allow, &message) {
           Ok(0)
         } else {
           Err(FfiError::bad_resource("gate ticket", ticket))
@@ -379,8 +390,8 @@ impl Engine {
         None
       };
       let certificates = self.certificates_for(&config.certificates)?;
-      self.thread.call(move |state| {
-        if !state.gate.is_attached() {
+      self.call(move |state| {
+        if !state.gate().is_attached() {
           return Err(invalid_state(
             "call gateAttach() before creating an RTCPeerConnection",
           ));
@@ -401,7 +412,7 @@ impl Engine {
             certificates,
             network,
           },
-          state.gate.net_gate(),
+          state.gate().net_gate(),
           state.io.clone(),
         )?;
         let handle = state.insert(Resource::Peer(peer.clone()));
@@ -420,18 +431,14 @@ impl Engine {
     cap: u32,
   ) -> i32 {
     ffi_out!(self, out, cap, {
-      self
-        .thread
-        .call(move |state| Ok(state.peer(pc)?.create_offer(ice_restart)?))
+      self.call(move |state| Ok(state.peer(pc)?.create_offer(ice_restart)?))
     })
   }
 
   /// `createAnswer()`: the SDP, into `out` ([`buf`]).
   fn pc_create_answer(&self, pc: u32, out: OutBuf, cap: u32) -> i32 {
     ffi_out!(self, out, cap, {
-      self
-        .thread
-        .call(move |state| Ok(state.peer(pc)?.create_answer()?))
+      self.call(move |state| Ok(state.peer(pc)?.create_answer()?))
     })
   }
 
@@ -439,7 +446,7 @@ impl Engine {
   fn pc_set_local_description(&self, pc: u32, kind: JsStr, sdp: JsStr) -> i32 {
     let (kind, sdp) = (kind.to_string(), sdp.to_string());
     ffi_guard!(self, {
-      self.thread.call(move |state| {
+      self.call(move |state| {
         state.peer(pc)?.set_local_description(&kind, sdp)?;
         Ok(0)
       })
@@ -455,7 +462,7 @@ impl Engine {
   fn pc_set_remote_description(&self, pc: u32, kind: JsStr, sdp: JsStr) -> i32 {
     let (kind, sdp) = (kind.to_string(), sdp.to_string());
     ffi_guard!(self, {
-      self.thread.call(move |state| {
+      self.call(move |state| {
         op_id(state.peer(pc)?.set_remote_description(&kind, sdp)?)
       })
     })
@@ -467,7 +474,7 @@ impl Engine {
   fn pc_add_ice_candidate(&self, pc: u32, candidate: JsStr) -> i32 {
     ffi_guard!(self, {
       let c: CandidateArg = parse_json("RTCIceCandidateInit", &candidate)?;
-      self.thread.call(move |state| {
+      self.call(move |state| {
         op_id(state.peer(pc)?.add_ice_candidate(
           c.candidate,
           c.sdp_mid,
@@ -483,9 +490,7 @@ impl Engine {
   /// into `out`.
   fn pc_descriptions(&self, pc: u32, out: OutBuf, cap: u32) -> i32 {
     ffi_out!(self, out, cap, {
-      self
-        .thread
-        .call(move |state| to_json(&state.peer(pc)?.descriptions()))
+      self.call(move |state| to_json(&state.peer(pc)?.descriptions()))
     })
   }
 
@@ -502,7 +507,7 @@ impl Engine {
     ffi_out!(self, out, cap, {
       let arg: DataChannelArg = parse_json("RTCDataChannelInit", &init)?;
       let init = arg.to_init()?;
-      self.thread.call(move |state| {
+      self.call(move |state| {
         let peer = state.peer(pc)?;
         if peer.is_closed() {
           return Err(invalid_state("RTCPeerConnection is closed"));
@@ -527,7 +532,7 @@ impl Engine {
     cap: u32,
   ) -> i32 {
     ffi_out!(self, out, cap, {
-      self.thread.call(move |state| {
+      self.call(move |state| {
         to_json(&state.peer(pc)?.stats(selected.then_some((key, sender)))?)
       })
     })
@@ -537,7 +542,7 @@ impl Engine {
   /// ignored). Its events end with a `null` event. 0 or an error code.
   fn pc_close(&self, pc: u32) -> i32 {
     ffi_guard!(self, {
-      self.thread.call(move |state| {
+      self.call(move |state| {
         state.close_peer(pc);
         Ok(0)
       })
@@ -548,7 +553,7 @@ impl Engine {
   /// the connection has sent on one, else `null`, as JSON into `out`.
   fn pc_selected_pair(&self, pc: u32, out: OutBuf, cap: u32) -> i32 {
     ffi_out!(self, out, cap, {
-      self.thread.call(move |state| {
+      self.call(move |state| {
         let peer = state.peer(pc)?;
         let protocol = if peer.selected_is_tcp() { "tcp" } else { "udp" };
         to_json(
@@ -564,9 +569,7 @@ impl Engine {
   /// candidate's fields, or `null`, as JSON into `out`.
   fn pc_ice_selected_pair(&self, pc: u32, out: OutBuf, cap: u32) -> i32 {
     ffi_out!(self, out, cap, {
-      self
-        .thread
-        .call(move |state| to_json(&state.peer(pc)?.ice_selected_pair()))
+      self.call(move |state| to_json(&state.peer(pc)?.ice_selected_pair()))
     })
   }
 
@@ -582,7 +585,7 @@ impl Engine {
       } else {
         None
       };
-      self.thread.call(move |state| {
+      self.call(move |state| {
         let relay_only = config.relay_only();
         state.peer(pc)?.set_ice_servers(specs, relay_only, tls);
         Ok(0)
@@ -607,7 +610,7 @@ impl Engine {
       // Copied once here, as the built-in op copies into the engine.
       // SAFETY: the shim passes the array and its own length (`buf`).
       let data = unsafe { data.bytes(len) }?.to_vec();
-      self.thread.call(move |state| {
+      self.call(move |state| {
         Ok(f64::from(state.peer(pc)?.send(channel, text, &data)?))
       })
     })
@@ -617,7 +620,7 @@ impl Engine {
   /// assigned since, or -1 (none yet, or an unknown connection; never an
   /// error, as the built-in op).
   fn dc_id(&self, pc: u32, channel: u32) -> i32 {
-    let id = self.thread.call(move |state| {
+    let id = self.call(move |state| {
       Ok(state.peer(pc).ok().and_then(|p| p.data_channel_id(channel)))
     });
     match id {
@@ -629,7 +632,7 @@ impl Engine {
   /// `bufferedAmountLowThreshold = threshold`. 0 or an error code.
   fn dc_set_low_threshold(&self, pc: u32, channel: u32, threshold: u32) -> i32 {
     ffi_guard!(self, {
-      self.thread.call(move |state| {
+      self.call(move |state| {
         state
           .peer(pc)?
           .set_buffered_amount_low_threshold(channel, threshold);
@@ -641,7 +644,7 @@ impl Engine {
   /// `close()` on a channel. 0 or an error code.
   fn dc_close(&self, pc: u32, channel: u32) -> i32 {
     ffi_guard!(self, {
-      self.thread.call(move |state| {
+      self.call(move |state| {
         state.peer(pc)?.close_data_channel(channel);
         Ok(0)
       })
@@ -1053,7 +1056,7 @@ impl Engine {
   ) -> i32 {
     let kind = kind.to_string();
     ffi_out!(self, out, cap, {
-      self.thread.call(move |_| {
+      self.call(move |_| {
         to_json(&rtci_host::media_types::capabilities(&kind, sender)?)
       })
     })
@@ -1093,25 +1096,21 @@ impl Engine {
   /// `out`.
   fn network_addresses(&self, network: u32, out: OutBuf, cap: u32) -> i32 {
     ffi_out!(self, out, cap, {
-      self
-        .thread
-        .call(move |state| to_json(&state.network(network)?.addresses()))
+      self.call(move |state| to_json(&state.network(network)?.addresses()))
     })
   }
 
   /// The network's ICE-TCP listener addresses, a JSON array into `out`.
   fn network_tcp_addresses(&self, network: u32, out: OutBuf, cap: u32) -> i32 {
     ffi_out!(self, out, cap, {
-      self
-        .thread
-        .call(move |state| to_json(&state.network(network)?.tcp_addresses()))
+      self.call(move |state| to_json(&state.network(network)?.tcp_addresses()))
     })
   }
 
   /// Closes a network (an unknown handle is ignored). 0 or an error code.
   fn network_close(&self, network: u32) -> i32 {
     ffi_guard!(self, {
-      self.thread.call(move |state| {
+      self.call(move |state| {
         state.close_network(network);
         Ok(0)
       })
@@ -1132,13 +1131,95 @@ impl Engine {
 
 /// Not exported.
 impl Engine {
+  /// `new` / `shared`: a handle (sink) on its own core or on the shared one.
+  fn start(options: &str, shared: bool) -> Self {
+    let id = NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed);
+    let mut failure = None;
+    let options = if options.trim().is_empty() {
+      EngineOptions::default()
+    } else {
+      parse_json::<EngineOptions>("engine options", options).unwrap_or_else(
+        |e| {
+          failure = Some(e);
+          EngineOptions::default()
+        },
+      )
+    };
+    if let Some(level) = &options.log_level {
+      logger::install();
+      if let Err(e) = rtci_host::set_engine_log_level(level) {
+        failure.get_or_insert(e.into());
+      }
+    }
+    let core = if shared {
+      let mut slot = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+      match slot.upgrade() {
+        Some(core) => core,
+        None => {
+          let (core, failed) = Core::spawn(id);
+          if let Some(e) = failed {
+            failure.get_or_insert(e);
+          } else {
+            *slot = Arc::downgrade(&core);
+          }
+          core
+        }
+      }
+    } else {
+      let (core, failed) = Core::spawn(id);
+      if let Some(e) = failed {
+        failure.get_or_insert(e);
+      }
+      core
+    };
+    let events = EventQueue::new(id);
+    if let Err(e) = events.spawn_notifier() {
+      failure.get_or_insert(FfiError::new(
+        error::POISONED,
+        format!("could not start the notifier thread: {e}"),
+      ));
+    }
+    let sink = events.clone();
+    if let Err(e) = core.thread.call(move |state| {
+      state.add_sink(id, sink);
+      Ok(())
+    }) {
+      failure.get_or_insert(e);
+    }
+    let failed = failure.is_some();
+    if let Some(e) = failure {
+      error::set_last_error(e);
+    }
+    Self {
+      id,
+      core,
+      events,
+      failed,
+    }
+  }
+
+  /// Runs `f` on the engine thread with this handle's sink current.
+  fn call<R: Send + 'static>(
+    &self,
+    f: impl FnOnce(&mut State) -> FfiResult<R> + Send + 'static,
+  ) -> FfiResult<R> {
+    if self.failed {
+      return Err(FfiError::poisoned());
+    }
+    let sink = self.id;
+    self.core.thread.call(move |state| {
+      state.sink = sink;
+      f(state)
+    })
+  }
+
   /// Runs `f` on connection `pc`, on the engine thread.
   fn peer_call<R: Send + 'static>(
     &self,
     pc: u32,
     f: impl FnOnce(&Peer) -> rtci_host::Result<R> + Send + 'static,
   ) -> FfiResult<R> {
-    self.thread.call(move |state| {
+    self.call(move |state| {
       let peer = state.peer(pc)?;
       Ok(f(&peer)?)
     })
@@ -1147,8 +1228,8 @@ impl Engine {
   /// Marks the engine poisoned and closes its resources (`ffi_guard!`'s
   /// panic path).
   fn poison(&self) {
-    self.poisoned.store(true, Ordering::Release);
-    self.thread.close_all();
+    self.core.poisoned.store(true, Ordering::Release);
+    self.core.thread.close_all();
   }
 
   /// Starts `Network::create` on the engine thread and waits (off
@@ -1156,17 +1237,20 @@ impl Engine {
   /// calls meanwhile. The engine closing ends the wait.
   fn create_network(&self, options: NetworkOptions) -> FfiResult<u32> {
     let (reply, result) = std::sync::mpsc::sync_channel(1);
-    self.thread.call(move |state| {
-      let gate = state.gate.net_gate();
+    self.call(move |state| {
+      let gate = state.gate().net_gate();
       let io = state.io.clone();
       let shared = state.shared();
+      let sink = state.sink;
       tokio::task::spawn_local(async move {
         let created = Network::create(options, gate, io).await;
         let state = shared.upgrade().filter(|s| !s.borrow().closing);
         let handle = match (created, state) {
-          (Ok(network), Some(state)) => {
-            Ok(state.borrow_mut().insert(Resource::Network(network)))
-          }
+          (Ok(network), Some(state)) => Ok(
+            state
+              .borrow_mut()
+              .insert_for(sink, Resource::Network(network)),
+          ),
           (Ok(network), None) => {
             network.close();
             Err(FfiError::new(
@@ -1189,7 +1273,11 @@ impl Engine {
   }
 
   fn store(&self) -> std::sync::MutexGuard<'_, CertificateStore> {
-    self.certificates.lock().unwrap_or_else(|e| e.into_inner())
+    self
+      .core
+      .certificates
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
   }
 
   /// `RTCConfiguration.certificates`, each unexpired (the constructor's
@@ -1218,6 +1306,7 @@ impl Engine {
   /// Mozilla roots (webpki-roots), built once.
   fn tls(&self) -> FfiResult<Arc<rustls::ClientConfig>> {
     self
+      .core
       .tls
       .get_or_init(|| {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -1242,8 +1331,14 @@ impl Drop for Engine {
     // drop): a panic here would cross the C boundary.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
       self.events.stop();
-      // The engine thread refuses whatever is still asking as it ends.
-      self.thread.shutdown();
+      // This handle's gate refuses what it was asked and its resources
+      // close; the engine thread ends with the core's last handle (the
+      // thread refuses whatever is still asking as it ends).
+      let id = self.id;
+      let _ = self.core.thread.call(move |state| {
+        state.remove_sink(id);
+        Ok(())
+      });
     }));
   }
 }

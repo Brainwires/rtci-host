@@ -7,6 +7,16 @@
 //! reply; the engine thread never blocks on JavaScript (events and gate
 //! questions go out through the queue, and what waits for a gate answer
 //! waits in a task), so a reply always comes.
+//!
+//! # Sinks
+//!
+//! One engine thread can serve several JavaScript threads (the main thread
+//! and its workers share the process-wide engine, `Engine::shared`). Each
+//! JavaScript-side `Engine` handle is a *sink*: its own event queue (and
+//! waker), its own permission gate (a worker's permissions are its own) and
+//! the resources it made. A call runs with its handle's sink as
+//! [`State::sink`]; a resource answers only its own sink's calls, its events
+//! go to its sink's queue, and closing a sink closes its resources.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -39,14 +49,23 @@ pub enum Resource {
   Network(Rc<Network>),
 }
 
-/// What the engine thread owns: the resources, the gate and the socket
-/// factory every resource gets.
+/// One JavaScript-side handle's part of the engine.
+struct Sink {
+  gate: FfiGate,
+  events: Arc<EventQueue>,
+}
+
+/// What the engine thread owns: the resources (each with its sink), the
+/// sinks, and the socket factory every resource gets.
 pub struct State {
   next: u32,
-  resources: HashMap<u32, Resource>,
-  pub gate: FfiGate,
+  resources: HashMap<u32, (u32, Resource)>,
+  sinks: HashMap<u32, Sink>,
+  /// The sink of the call being run (`Engine`'s handle id).
+  pub sink: u32,
   pub io: Rc<dyn NetIo>,
-  pub events: Arc<EventQueue>,
+  /// A detached gate, for a call whose sink is gone (it refuses).
+  orphan_gate: FfiGate,
   /// This state, for tasks that finish a call later (`network_create`):
   /// they borrow it between jobs, never during one.
   this: Weak<RefCell<State>>,
@@ -58,16 +77,56 @@ pub struct State {
 impl State {
   /// On the engine thread, inside its `LocalSet` (the gate spawns its
   /// forwarding task).
-  fn new(events: Arc<EventQueue>) -> Self {
+  fn new() -> Self {
     Self {
       next: 0,
       resources: HashMap::new(),
-      gate: FfiGate::new(events.clone()),
+      sinks: HashMap::new(),
+      sink: 0,
       io: Rc::new(PlainNetIo),
-      events,
+      orphan_gate: FfiGate::new(EventQueue::new(0)),
       this: Weak::new(),
       closing: false,
     }
+  }
+
+  /// Adds sink `id` (a new JavaScript-side handle) with its queue; its gate
+  /// starts detached.
+  pub fn add_sink(&mut self, id: u32, events: Arc<EventQueue>) {
+    let gate = FfiGate::new(events.clone());
+    self.sinks.insert(id, Sink { gate, events });
+  }
+
+  /// Removes sink `id`: its gate refuses what it was asked, and its
+  /// resources close (their events are dropped with the queue).
+  pub fn remove_sink(&mut self, id: u32) {
+    if let Some(sink) = self.sinks.remove(&id) {
+      sink.gate.detach();
+    }
+    let owned: Vec<u32> = self
+      .resources
+      .iter()
+      .filter(|(_, (owner, _))| *owner == id)
+      .map(|(handle, _)| *handle)
+      .collect();
+    for handle in owned {
+      if let Some((_, resource)) = self.resources.remove(&handle) {
+        close(resource);
+      }
+    }
+  }
+
+  /// The current sink's gate (a detached one when the sink is gone).
+  pub fn gate(&self) -> &FfiGate {
+    self
+      .sinks
+      .get(&self.sink)
+      .map_or(&self.orphan_gate, |sink| &sink.gate)
+  }
+
+  /// The current sink's queue.
+  fn events(&self) -> Option<Arc<EventQueue>> {
+    self.sinks.get(&self.sink).map(|sink| sink.events.clone())
   }
 
   /// A handle on this state for a task (see [`State::this`]).
@@ -75,7 +134,8 @@ impl State {
     self.this.clone()
   }
 
-  /// Keeps `resource` under a new handle (never 0, the engine's own).
+  /// Keeps `resource` under a new handle (never 0, the engine's own), owned
+  /// by the current sink.
   pub fn insert(&mut self, resource: Resource) -> u32 {
     loop {
       self.next = self.next.wrapping_add(1);
@@ -88,46 +148,68 @@ impl State {
         break;
       }
     }
-    self.resources.insert(self.next, resource);
+    self.resources.insert(self.next, (self.sink, resource));
     self.next
   }
 
-  pub fn peer(&self, handle: u32) -> FfiResult<Rc<Peer>> {
+  /// Keeps `resource` for `sink` (a task finishing a call later, when
+  /// [`State::sink`] is another call's).
+  pub fn insert_for(&mut self, sink: u32, resource: Resource) -> u32 {
+    let current = std::mem::replace(&mut self.sink, sink);
+    let handle = self.insert(resource);
+    self.sink = current;
+    handle
+  }
+
+  /// The current sink's resource `handle`.
+  fn own(&self, handle: u32) -> Option<&Resource> {
     match self.resources.get(&handle) {
+      Some((owner, resource)) if *owner == self.sink => Some(resource),
+      _ => None,
+    }
+  }
+
+  pub fn peer(&self, handle: u32) -> FfiResult<Rc<Peer>> {
+    match self.own(handle) {
       Some(Resource::Peer(peer)) => Ok(peer.clone()),
       _ => Err(FfiError::bad_resource("rtcPeerConnection", handle)),
     }
   }
 
   pub fn network(&self, handle: u32) -> FfiResult<Rc<Network>> {
-    match self.resources.get(&handle) {
+    match self.own(handle) {
       Some(Resource::Network(network)) => Ok(network.clone()),
       _ => Err(FfiError::bad_resource("webrtcNetwork", handle)),
     }
   }
 
-  /// Removes and closes a connection; unknown handles are ignored (as the
-  /// built-in `op_webrtc_pc_close`).
+  /// Removes and closes one of the current sink's connections; unknown
+  /// handles are ignored (as the built-in `op_webrtc_pc_close`).
   pub fn close_peer(&mut self, handle: u32) {
-    if matches!(self.resources.get(&handle), Some(Resource::Peer(_)))
-      && let Some(Resource::Peer(peer)) = self.resources.remove(&handle)
+    if matches!(self.own(handle), Some(Resource::Peer(_)))
+      && let Some((_, Resource::Peer(peer))) = self.resources.remove(&handle)
     {
       peer.close();
     }
   }
 
   pub fn close_network(&mut self, handle: u32) {
-    if matches!(self.resources.get(&handle), Some(Resource::Network(_)))
-      && let Some(Resource::Network(network)) = self.resources.remove(&handle)
+    if matches!(self.own(handle), Some(Resource::Network(_)))
+      && let Some((_, Resource::Network(network))) =
+        self.resources.remove(&handle)
     {
       network.close();
     }
   }
 
-  /// Delivers `peer`'s events to the queue under `handle` until it closes,
-  /// then the end record (`pc_next_events` resolves to `null`).
+  /// Delivers `peer`'s events to the current sink's queue under `handle`
+  /// until it closes, then the end record (`pc_next_events` resolves to
+  /// `null`).
   pub fn spawn_pump(&self, handle: u32, peer: Rc<Peer>) {
-    let events = self.events.clone();
+    let Some(events) = self.events() else {
+      peer.close();
+      return;
+    };
     tokio::task::spawn_local(async move {
       while let Some(batch) = peer.next_events().await {
         for event in batch {
@@ -139,12 +221,16 @@ impl State {
   }
 
   fn close_all(&mut self) {
-    for (_, resource) in self.resources.drain() {
-      match resource {
-        Resource::Peer(peer) => peer.close(),
-        Resource::Network(network) => network.close(),
-      }
+    for (_, (_, resource)) in self.resources.drain() {
+      close(resource);
     }
+  }
+}
+
+fn close(resource: Resource) {
+  match resource {
+    Resource::Peer(peer) => peer.close(),
+    Resource::Network(network) => network.close(),
   }
 }
 
@@ -180,14 +266,13 @@ pub struct EngineThread {
 impl EngineThread {
   pub fn spawn(
     engine_id: u32,
-    events: Arc<EventQueue>,
     poisoned: Arc<AtomicBool>,
   ) -> std::io::Result<Self> {
     let (tx, rx) = mpsc::unbounded_channel();
     let flag = poisoned.clone();
     let thread = std::thread::Builder::new()
       .name(format!("rtci-ffi-engine-{engine_id}"))
-      .spawn(move || run(rx, events, flag))?;
+      .spawn(move || run(rx, flag))?;
     Ok(Self {
       tx,
       thread: Some(thread),
@@ -260,11 +345,7 @@ impl Drop for EngineThread {
   }
 }
 
-fn run(
-  mut rx: mpsc::UnboundedReceiver<Command>,
-  events: Arc<EventQueue>,
-  poisoned: Arc<AtomicBool>,
-) {
+fn run(mut rx: mpsc::UnboundedReceiver<Command>, poisoned: Arc<AtomicBool>) {
   let runtime = match tokio::runtime::Builder::new_current_thread()
     .enable_all()
     .build()
@@ -278,7 +359,7 @@ fn run(
   };
   let local = tokio::task::LocalSet::new();
   local.block_on(&runtime, async move {
-    let state = Rc::new(RefCell::new(State::new(events)));
+    let state = Rc::new(RefCell::new(State::new()));
     state.borrow_mut().this = Rc::downgrade(&state);
     while let Some(command) = rx.recv().await {
       match command {
@@ -302,7 +383,10 @@ fn run(
     let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
       let mut state = state.borrow_mut();
       state.closing = true;
-      state.gate.detach();
+      for sink in state.sinks.values() {
+        sink.gate.detach();
+      }
+      state.orphan_gate.detach();
       state.close_all();
     }));
     // Let the drivers and pumps see the close (a graceful close sends DTLS

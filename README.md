@@ -187,10 +187,12 @@ deno run --unstable-ffi \
   --allow-net=... app.ts
 ```
 
-Data channels work today; media, a standalone `RTCIceTransport`, encoded
-transforms and transferring channels throw `NotSupportedError` until later steps
-([`js/README.md`](js/README.md) lists them, and the differences from a built-in
-WebRTC).
+Data channels, media (with fake capture devices), workers (one engine for
+the process), transferring a channel to a worker, encoded transforms and SFrame
+work; a standalone `RTCIceTransport` throws `NotSupportedError`
+([`js/README.md`](js/README.md) says what works and lists the differences from
+a built-in WebRTC). Workers load the shim with one line,
+`import "./js/auto.ts";`.
 
 ### Security
 

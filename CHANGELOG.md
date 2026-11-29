@@ -26,6 +26,15 @@ may break).
   (`pcAddTransceiver` ... `receiverTransform`); the shim implements every
   media op over them and installs `navigator.mediaDevices` and the
   media-device classes on the window's global.
+- Workers (B4): `Engine.shared` hands out handles on one process-wide
+  engine thread; each handle (a sink) has its own event queue and waker, its
+  own permission gate and its own resources. The shim takes the shared engine
+  by default (`engine: "own"` for a realm's own), loads in a worker with
+  `import "./js/auto.ts"`, transfers an `RTCDataChannel` through `postMessage`
+  on `Worker`, `MessagePort` and the worker scope (the vendored
+  `05_transfer.js` steps, a token with a `MessagePort`), serializes encoded
+  frames and certificates the same way, delivers `rtctransform` in a worker,
+  and installs the encoded-transform and SFrame globals.
 - The shim (`js/`) reads results through `engine_abi.ts` and picks how the
   engine wakes it (`wake: "auto"`, the default): the thread-safe callback
   under a bare `--allow-ffi`, polling under a scoped one (a

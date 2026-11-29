@@ -12,6 +12,10 @@
  * const pc = new RTCPeerConnection();
  * ```
  *
+ * Or in one line, in the main module or a worker: `import "./js/auto.ts";`.
+ * Workers that load it share the process-wide engine, receive transferred
+ * `RTCDataChannel`s and run `RTCRtpScriptTransform`s.
+ *
  * Run with `--unstable-ffi --allow-ffi=/abs/path/rtci_ffi.<target>.<ext>`
  * (scoped to the one library), `--allow-read` of the library and its
  * `.sha256`, and the net permissions the connections need. Every value
@@ -28,19 +32,27 @@ import webrtcScript from "./vendor/01_webrtc.js";
 import mediaDevicesScript from "./vendor/02_media_devices.js";
 import encodedTransformScript from "./vendor/03_encoded_transform.js";
 import sframeScript from "./vendor/04_sframe.js";
+import transferScript from "./vendor/05_transfer.js";
 import identityScript from "./vendor/06_identity.js";
 import { createEnv, DELTAS } from "./env.ts";
 import { createGate, type PermissionsLike } from "./gate.ts";
 import { type LibraryOptions, loadLibrary } from "./library.ts";
 import { adaptEngine } from "./engine_abi.ts";
 import {
+  type CloneHooks,
+  createTransferBridge,
+  installCloneHooks,
+} from "./clone.ts";
+import {
   createFfiTransport,
   type EngineLike,
   type FfiTransport,
 } from "./transport_ffi.ts";
 import { defaultErrorClasses, notSupported } from "./errors.ts";
+import { defineEventHandler } from "./env.ts";
 
 export { DELTAS } from "./env.ts";
+export { installCloneHooks } from "./clone.ts";
 export { EXPECTED_BUILD_ID, LibraryError } from "./library.ts";
 export { UNSUPPORTED } from "./transport_ffi.ts";
 
@@ -57,6 +69,11 @@ export interface LoadOptions extends LibraryOptions {
   logLevel?: string;
   /** Tests: the permissions the gate answers from. */
   permissions?: PermissionsLike;
+  /** `"shared"` (default): the process-wide engine (`Engine.shared`): the
+   * main thread and every worker that loads the shim run one engine thread,
+   * each with its own events, gate and connections. `"own"`: an engine
+   * thread of this realm's own (`new Engine`). */
+  engine?: "shared" | "own";
 }
 
 export interface InstallOptions extends LoadOptions {
@@ -65,12 +82,16 @@ export interface InstallOptions extends LoadOptions {
   replace?: boolean;
 }
 
-/** The globals `install()` defines, as front end A does: the W3C classes on
- * every global object, `RTCIdentityAssertion` and the media-device classes
- * (and `navigator.mediaDevices`) on the window's only. */
+/** The globals `install()` defines, as front end A does: the W3C classes and
+ * the encoded frames and SFrame streams on every global object;
+ * `RTCIdentityAssertion`, the media-device classes (and
+ * `navigator.mediaDevices`), `RTCRtpScriptTransform` and the SFrame
+ * transforms on the window's; `RTCRtpScriptTransformer`, `RTCTransformEvent`
+ * and `KeyFrameRequestEvent` (and `onrtctransform`) on a worker's. */
 export const GLOBAL_NAMES = Object.freeze(
   [
     "InputDeviceInfo",
+    "KeyFrameRequestEvent",
     "MediaDeviceInfo",
     "MediaDevices",
     "OverconstrainedError",
@@ -83,6 +104,8 @@ export const GLOBAL_NAMES = Object.freeze(
     "RTCDataChannel",
     "RTCDataChannelEvent",
     "RTCDtlsTransport",
+    "RTCEncodedAudioFrame",
+    "RTCEncodedVideoFrame",
     "RTCError",
     "RTCErrorEvent",
     "RTCIceCandidate",
@@ -93,12 +116,20 @@ export const GLOBAL_NAMES = Object.freeze(
     "RTCPeerConnectionIceErrorEvent",
     "RTCPeerConnectionIceEvent",
     "RTCRtpReceiver",
+    "RTCRtpSFrameDecryptor",
+    "RTCRtpSFrameEncryptor",
+    "RTCRtpScriptTransform",
+    "RTCRtpScriptTransformer",
     "RTCRtpSender",
     "RTCRtpTransceiver",
     "RTCSctpTransport",
     "RTCSessionDescription",
     "RTCStatsReport",
     "RTCTrackEvent",
+    "RTCTransformEvent",
+    "SFrameDecryptorStream",
+    "SFrameEncryptorStream",
+    "SFrameTransformErrorEvent",
   ] as const,
 );
 
@@ -114,7 +145,28 @@ const GLOBAL_SOURCES: Readonly<
   MediaDevices: { module: "mediaDevices", scope: "window" },
   OverconstrainedError: { module: "mediaDevices", scope: "window" },
   RTCIdentityAssertion: { scope: "window" },
+  KeyFrameRequestEvent: { module: "encodedTransform", scope: "worker" },
+  RTCEncodedAudioFrame: { module: "encodedTransform" },
+  RTCEncodedVideoFrame: { module: "encodedTransform" },
+  RTCRtpScriptTransform: { module: "encodedTransform", scope: "window" },
+  RTCRtpScriptTransformer: { module: "encodedTransform", scope: "worker" },
+  RTCTransformEvent: { module: "encodedTransform", scope: "worker" },
+  RTCRtpSFrameDecryptor: { module: "sframe", scope: "window" },
+  RTCRtpSFrameEncryptor: { module: "sframe", scope: "window" },
+  SFrameDecryptorStream: { module: "sframe" },
+  SFrameEncryptorStream: { module: "sframe" },
+  SFrameTransformErrorEvent: { module: "sframe" },
 };
+
+/** What `install()` needs of `build()` beyond the public API. */
+const INTERNAL = Symbol("rtci webrtc internals");
+
+interface Internal {
+  cloneHooks: CloneHooks;
+  /** 03_encoded_transform.js' worker side: the message key, the receiver. */
+  transformKey: string;
+  receiveTransform(message: unknown, dispatch: (e: Event) => void): boolean;
+}
 
 /** Whether this global object is a worker's. */
 export function isWorkerScope(g: object = globalThis): boolean {
@@ -165,14 +217,15 @@ export function resolveWake(
 /** Opens the library and builds the API without touching any global. */
 export async function load(options: LoadOptions = {}): Promise<RtciWebRtc> {
   const lib = await loadLibrary(options);
+  const engineOptions = JSON.stringify(
+    options.logLevel ? { logLevel: options.logLevel } : {},
+  );
   const transport = createFfiTransport({
     createEngine: (): EngineLike =>
       adaptEngine(
-        new lib.Engine(
-          JSON.stringify(
-            options.logLevel ? { logLevel: options.logLevel } : {},
-          ),
-        ),
+        options.engine === "own"
+          ? new lib.Engine(engineOptions)
+          : lib.Engine.shared(engineOptions),
       ),
     gate: createGate({
       prompt: options.prompt,
@@ -195,21 +248,21 @@ export function build(
     encodedTransform: encodedTransformScript.createEncodedTransform,
     sframe: sframeScript.createSFrame,
     identity: identityScript.createIdentity,
+    transfer: transferScript.createTransfer,
   };
   const instances: Record<string, unknown> = {};
   const module = (name: string): unknown => {
     if (Object.hasOwn(instances, name)) return instances[name];
     const factory = factories[name];
     if (factory === undefined) {
-      // "transfer" (05_transfer.js): reached only through the runtime's
-      // structured-clone hooks, which a library can't register.
-      throw notSupported(classes, `The WebRTC module "${name}"`, "B4");
+      throw notSupported(classes, `The WebRTC module "${name}"`, "-");
     }
     const instance = factory(transport.transport, env);
     instances[name] = instance;
     return instance;
   };
-  const env = createEnv({ hooks: transport, module });
+  const bridge = createTransferBridge(globalThis.MessageChannel);
+  const env = createEnv({ hooks: transport, module, bridge });
   const webrtc = module("webrtc") as Any;
   const named: Record<string, Any> = {};
   for (const name of GLOBAL_NAMES) {
@@ -218,7 +271,39 @@ export function build(
   }
   const unload = () => transport.dispose();
   globalThis.addEventListener("unload", unload);
-  return {
+  const cloneHooks: CloneHooks = {
+    brand: env.core.hostObjectBrand,
+    sendChannel(channel) {
+      const port = (module("transfer") as Any).transferSteps(
+        channel,
+      ) as MessagePort;
+      return { port, holder: bridge.holderOf(port) };
+    },
+    receiveChannel(port, holder) {
+      bridge.expect(port, holder);
+      return (module("transfer") as Any).transferReceivingSteps(port);
+    },
+    deserialize(serialized) {
+      if (serialized?.type === "RTCCertificate") {
+        try {
+          return webrtc.deserializeCertificate(serialized);
+        } catch {
+          // Not where RTCCertificate is exposed (front end A: messageerror).
+          return serialized;
+        }
+      }
+      return (module("encodedTransform") as Any).deserializeFrame(serialized);
+    },
+  };
+  const internal: Internal = {
+    cloneHooks,
+    get transformKey() {
+      return (module("encodedTransform") as Any).TRANSFORM_KEY;
+    },
+    receiveTransform: (message, dispatch) =>
+      (module("encodedTransform") as Any).receiveTransform(message, dispatch),
+  };
+  const api: RtciWebRtc = {
     classes: Object.freeze(named) as RtciWebRtc["classes"],
     mediaDevices: () => (module("mediaDevices") as Any).getMediaDevices(),
     webrtc: webrtc.webrtcNs,
@@ -230,6 +315,15 @@ export function build(
       transport.dispose();
     },
   };
+  Object.defineProperty(api, INTERNAL, { value: internal });
+  return api;
+}
+
+/** The postMessage hooks of an API from `load()` / `build()`, for
+ * `installCloneHooks` (clone.ts): what `install()` puts on postMessage and
+ * MessageEvent, for a setup that doesn't install the globals. */
+export function cloneHooksOf(api: RtciWebRtc): CloneHooks {
+  return ((api as Any)[INTERNAL] as Internal).cloneHooks;
 }
 
 /** Opens the library and defines the WebRTC globals (non-enumerable, as the
@@ -238,6 +332,7 @@ export async function install(
   options: InstallOptions = {},
 ): Promise<RtciWebRtc> {
   const api = await load(options);
+  const internal = (api as Any)[INTERNAL] as Internal;
   const installed: string[] = [];
   const previous = new Map<string, PropertyDescriptor | undefined>();
   const define = (target: object, name: string, value: unknown) => {
@@ -288,6 +383,34 @@ export async function install(
       }
     }
   }
+  // postMessage and MessageEvent: transferable channels, serializable
+  // frames and certificates (clone.ts).
+  const uninstallClone = installCloneHooks(internal.cloneHooks);
+  installed.push("postMessage (RTCDataChannel, frames, certificates)");
+  // A worker: `rtctransform` for an RTCRtpScriptTransform's message, before
+  // the app's message listeners (front end A's worker loop does this).
+  let uninstallTransform = () => {};
+  if (worker) {
+    const g = globalThis as Any;
+    if (!("onrtctransform" in g)) {
+      defineEventHandler(g, "rtctransform");
+      installed.push("onrtctransform");
+    }
+    const key = internal.transformKey;
+    const onMessage = (event: Event) => {
+      const data = (event as MessageEvent).data;
+      if (
+        data === null || typeof data !== "object" || !Object.hasOwn(data, key)
+      ) return;
+      if (
+        internal.receiveTransform(data, (e: Event) => g.dispatchEvent(e))
+      ) {
+        event.stopImmediatePropagation();
+      }
+    };
+    g.addEventListener("message", onMessage);
+    uninstallTransform = () => g.removeEventListener("message", onMessage);
+  }
   const deno = (globalThis as Any).Deno;
   const denoDone = deno ? define(deno, "webrtc", api.webrtc) : false;
   if (denoDone) installed.push("Deno.webrtc");
@@ -296,6 +419,8 @@ export async function install(
     installed: Object.freeze([...installed]),
     dispose() {
       api.dispose();
+      uninstallClone();
+      uninstallTransform();
       for (const [name, before] of previous) {
         if (before === undefined) delete (globalThis as Any)[name];
         else Object.defineProperty(globalThis, name, before);

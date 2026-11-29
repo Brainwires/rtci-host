@@ -15,6 +15,8 @@ inputs:
 | ------------------ | ------------------------------------------------------------------------------ |
 | `mod.ts`           | `install()` / `load()`: opens the library, builds the API, defines the globals |
 | `library.ts`       | checksum before `dlopen`, `buildId()` after                                    |
+| `auto.ts`          | `import "./js/auto.ts"`: `install()` in one line, in a page or a worker        |
+| `clone.ts`         | postMessage: transferred `RTCDataChannel`s, serialized frames and certificates |
 | `engine_abi.ts`    | rtci-ffi's buffer convention under the transport's string-returning `Engine`   |
 | `transport_ffi.ts` | the `transport`: the ops over `Engine`, the waker, the drain, ref/unref        |
 | `events.ts`        | the drain batch format                                                         |
@@ -45,14 +47,16 @@ webrtc.dispose(); // closes every connection, removes the globals
   thread-safe callback under a bare `--allow-ffi` (or `--allow-all`) and polls
   otherwise; `"thread-safe"` / `"poll"` force one. `api.wake` says which ran.
 - `logLevel`: the engine's log level at start.
+- `engine` (default `"shared"`): the process-wide engine, shared with workers;
+  `"own"` starts one for this realm alone.
 
 `load(options)` builds the same API without touching any global
 (`api.classes.RTCPeerConnection`, `api.webrtc` for `Deno.webrtc`).
 
 ## What works
 
-Data channels (B1/B2) and media (B3): every op but a standalone
-`RTCIceTransport`'s.
+Data channels (B1/B2), media (B3), and workers, transferred channels and encoded
+transforms (B4, below): every op but a standalone `RTCIceTransport`'s.
 
 | Op (`op_webrtc_*`)                                                                                                                                                                                                                          | Over                                                                                                                                                                                                                     |
 | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -79,10 +83,45 @@ Each throws a `DOMException` `NotSupportedError` naming its step:
   `ice_gather`, `ice_local_parameters`, `ice_next_events`, `ice_selected_pair`,
   `ice_start`, `ice_stop` (rtci-host's `IceTransport` has no rtci-ffi calls
   yet). A connection's own ICE transport works.
-- **B4, workers and transforms:** WebRTC Encoded Transform and SFrame (the
-  engine calls exist; their globals are not installed), transferring an
-  `RTCDataChannel` (`05_transfer.js`), one engine shared by workers (today each
-  worker that installs the shim gets its own engine).
+
+## Workers, transferred channels, encoded transforms
+
+Workers load the shim too, with one line (`import "./js/auto.ts";`, which is
+`await install()`), and that also gives them `RTCPeerConnection`. A worker's
+global gets `RTCRtpScriptTransformer`, `RTCTransformEvent`,
+`KeyFrameRequestEvent` and `onrtctransform`; the window's
+`RTCRtpScriptTransform`, `RTCRtpSFrameEncryptor` / `Decryptor` and
+`navigator.mediaDevices`; both the encoded frames and the SFrame streams.
+
+- **One engine for the process.** `install()` / `load()` take the process-wide
+  engine (`Engine.shared`, option `engine: "shared"`, the default): the main
+  thread and every worker run one engine thread. Each realm's handle has its own
+  events, waker and permission gate (a worker answers with its own permissions)
+  and reaches only the connections it made. `engine: "own"` starts a thread for
+  the realm alone.
+- **Transferring a data channel** (`worker.postMessage(dc, [dc])`, or over a
+  `MessagePort`, or a worker's `postMessage`). The runtime transfers only types
+  it knows, so `install()` wraps `postMessage` on `Worker`, `MessagePort` and
+  the worker global scope. A channel in the transfer list runs the vendored
+  `05_transfer.js` transfer steps (the original is detached: `readyState`
+  `"closed"`) and travels as a token holding a `MessagePort` and the channel's
+  data holder; the receiving realm's shim (a `data` accessor on
+  `MessageEvent.prototype`) runs the receiving steps and hands the app an
+  `RTCDataChannel`. As in front end A, the channel stays with its connection:
+  the connection's realm forwards the channel's events over the port, and the
+  received channel's `send()` / `close()` / `bufferedAmountLowThreshold` go back
+  over it. The receiving realm needs no engine.
+- **Encoded transforms and SFrame.**
+  `sender.transform = new
+  RTCRtpScriptTransform(worker, options)` posts the
+  transform's port to the worker; the worker's shim takes that message in a
+  `message` listener and fires `rtctransform`. Frames cross as tokens too (front
+  end A's `hostObjectBrand` serializer, run by the shim), so the worker gets
+  `RTCEncodedAudioFrame` / `RTCEncodedVideoFrame` objects, and so does any
+  `postMessage` of a frame between realms with the shim. A sender's frames are
+  the fake devices' (`sender_fake_frame`); a receiver's are its RTP put back
+  together (`receiver_transform`). SFrame is the vendored `04_sframe.js` over
+  them.
 
 ## Known differences from the built-in front end
 
@@ -93,9 +132,16 @@ Each throws a `DOMException` `NotSupportedError` naming its step:
   `RTCSessionDescription`, `RTCIceCandidate`, `RTCError`, `RTCStatsReport`,
   `RTCIceCandidatePair` or `RTCRtp*` object copies it instead of throwing a
   `DataCloneError`.
-- No host-object brand: `RTCCertificate` is not Serializable and
-  `RTCDataChannel` not Transferable (`postMessage(dc, [dc])` throws a
-  `DataCloneError`).
+- No host-object brand the runtime knows: transferring a channel and serializing
+  a frame or certificate work through `postMessage` once `install()` has wrapped
+  it (above), in realms that installed the shim; `structuredClone()` (and an API
+  from `load()` without `install()`) can't: a channel isn't transferable there,
+  and a frame or certificate clones to a plain object. `install()` adds a `data`
+  accessor to `MessageEvent.prototype` (its tokens are turned back on first
+  read).
+- A worker's shim takes an `RTCRtpScriptTransform`'s message in a `message`
+  listener it adds at `install()`: listeners the worker added before it loaded
+  the shim see that message first.
 - The isolated IdP worker (WebRTC Identity) needs `Worker`'s `deno.permissions`
   (`--unstable-worker-options`); without it the IdP fails with
   `idp-load-failure`, never in a worker with the app's permissions. The proxy
@@ -206,6 +252,11 @@ DENO_FAKE_MEDIA_DEVICES=1 deno test --unstable-ffi --allow-ffi=$LIB \
   --allow-read=$PWD/../crates/rtci-ffi/bindings/,$PWD/../crates/rtci-ffi/Cargo.toml \
   --allow-net=127.0.0.1 --allow-sys=networkInterfaces --no-prompt \
   tests/media_loopback_test.ts
+# workers: a transferred channel, a worker's own connections, a transform:
+DENO_FAKE_MEDIA_DEVICES=1 deno test --unstable-ffi --allow-ffi=$LIB \
+  --allow-read=$PWD/../crates/rtci-ffi/bindings/,$PWD/../crates/rtci-ffi/Cargo.toml,$PWD \
+  --allow-net=127.0.0.1 --allow-sys=networkInterfaces --no-prompt \
+  tests/worker_test.ts
 # and with no net permission (the "nothing connects" case):
 deno test --unstable-ffi --allow-ffi=$LIB \
   --allow-read=$PWD/../crates/rtci-ffi/bindings/ --no-prompt tests/loopback_test.ts

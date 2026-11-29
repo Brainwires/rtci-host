@@ -8,7 +8,7 @@
 import * as types from "node:util/types";
 import makePrimordials from "./vendor/00_primordials.js";
 import makeWebidl from "./vendor/00_webidl.js";
-import { defaultErrorClasses, notSupported } from "./errors.ts";
+import type { TransferBridge } from "./clone.ts";
 import type { FfiTransport } from "./transport_ffi.ts";
 
 /** Where front end B's env differs from front end A's (README "Known
@@ -16,7 +16,8 @@ import type { FfiTransport } from "./transport_ffi.ts";
 export const DELTAS: readonly string[] = Object.freeze([
   "isTrusted: events the shim fires have isTrusted === false (setIsTrusted is a no-op: only the runtime can set it).",
   "markNotSerializable is a no-op: structuredClone() of an RTCSessionDescription, RTCIceCandidate, RTCError, RTCStatsReport, RTCIceCandidatePair or RTCRtp* object copies its own enumerable properties instead of throwing a DataCloneError.",
-  "hostObjectBrand is a private symbol: RTCCertificate is not Serializable (structuredClone() yields a plain object, not a certificate) and RTCDataChannel is not Transferable (postMessage(dc, [dc]) throws a DataCloneError); 05_transfer.js is never reached.",
+  "hostObjectBrand is a private symbol the runtime doesn't know: install() wraps postMessage on Worker, MessagePort and a worker's global scope, so a transferred RTCDataChannel and a serialized RTCCertificate or RTCEncoded*Frame travel as tokens (turned back by a data accessor install() adds to MessageEvent.prototype); structuredClone() and load() without install() don't do this (a channel isn't transferable there, a frame or certificate clones to a plain object).",
+  "A worker that imports the shim takes an RTCRtpScriptTransform's message in a message listener install() adds: message listeners added before the shim loaded see it (as a message event) first.",
   "The isolated IdP worker (WebRTC Identity) needs Worker's deno.permissions option (--unstable-worker-options on Deno); without it an IdP fails with idp-load-failure, never with a worker that has the app's permissions. The IdP proxy runs from a blob: URL, not the IdP's URL.",
   "fetch, Worker, crypto, URL, timers, streams, events and MessageChannel are the globals as they were when the shim was installed (front end A uses the runtime's internal ones, which an app can't replace).",
   "primordials are captured when the shim is installed: built-ins an app changed before that are seen changed.",
@@ -36,6 +37,8 @@ export interface EnvOptions {
   hooks: TransportHooks;
   /** The sibling factories' instances, made once on first use. */
   module: (name: string) => unknown;
+  /** What 05_transfer.js asks of the runtime (clone.ts). */
+  bridge: TransferBridge;
 }
 
 // deno-lint-ignore no-explicit-any
@@ -184,16 +187,12 @@ function idpWorkers(Worker: typeof globalThis.Worker) {
 /** The env for `createWebRtc(transport, env)` and its siblings. */
 export function createEnv(options: EnvOptions): Any {
   const g = globalThis as Any;
-  const classes = defaultErrorClasses();
   const primordials = capturePrimordials();
   const internals = {};
   const webidl = createWebidl(primordials, internals);
   const encoder = new TextEncoder();
   const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
-  const { hooks } = options;
-  const unsupportedTransfer = () => {
-    throw notSupported(classes, "Transferring an RTCDataChannel", "B4");
-  };
+  const { hooks, bridge } = options;
   // Captured now: the shim keeps working if the app replaces a global later.
   const {
     DOMException,
@@ -209,7 +208,6 @@ export function createEnv(options: EnvOptions): Any {
     ReadableStream,
     WritableStream,
     TransformStream,
-    MessageChannel,
     crypto,
     CryptoKey,
     URL,
@@ -240,12 +238,12 @@ export function createEnv(options: EnvOptions): Any {
       },
       refOpPromise: hooks.refOpPromise,
       unrefOpPromise: hooks.unrefOpPromise,
-      getTransferableResource: unsupportedTransfer,
+      getTransferableResource: bridge.getTransferableResource,
     }),
     ops: Object.freeze({
       __proto__: null,
       op_base64_encode_from_buffer: base64,
-      op_message_port_recv_message_sync: unsupportedTransfer,
+      op_message_port_recv_message_sync: bridge.recvMessageSync,
       op_void_async_deferred: hooks.deferred,
     }),
     webidl,
@@ -267,10 +265,11 @@ export function createEnv(options: EnvOptions): Any {
     ReadableStream,
     WritableStream,
     TransformStream,
-    MessageChannel,
+    // Records the data holder 05_transfer.js posts first (clone.ts).
+    MessageChannel: bridge.MessageChannel,
     markNotSerializable: () => {},
-    deserializeJsMessageData: unsupportedTransfer,
-    getMessagePortId: unsupportedTransfer,
+    deserializeJsMessageData: bridge.deserializeJsMessageData,
+    getMessagePortId: bridge.getMessagePortId,
     WorkerGlobalScope,
     crypto,
     CryptoKey,

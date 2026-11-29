@@ -1,15 +1,17 @@
 // Copyright 2026 Brainwires. MIT OR Apache-2.0.
 
-//! `FfiGate`: the engine's [`NetGate`], rtci-host's [`AskGate`] with its
-//! questions forwarded to the shim as `gaterequest` events (engine handle
-//! 0) and its answers coming back through `Engine::gate_answer`.
+//! `FfiGate`: a sink's [`NetGate`] (one per JavaScript-side `Engine`
+//! handle, so each thread answers with its own permissions), rtci-host's
+//! [`AskGate`] with its questions forwarded to the shim as `gaterequest`
+//! events (engine handle 0) and its answers coming back through
+//! `Engine::gate_answer`.
 //!
 //! - Before `gate_attach()`, everything is refused at once
 //!   ([`NOT_ATTACHED`]): deny by default, also for a script that loads the
 //!   library without the shim. A refusal a connection got this way is kept
 //!   for its life, which is why `pc_create` refuses to run before it.
 //! - After it, a known answer is used (the gate remembers answers for every
-//!   connection of the engine), and an unknown one is asked: the engine
+//!   connection of the sink), and an unknown one is asked: the engine
 //!   waits for the answer (no socket, name lookup or datagram before an
 //!   allow), and an answer that doesn't come within the gate's timeout
 //!   (10 s) is a refusal.
@@ -18,6 +20,7 @@
 //! notifier `AskGate` runs only wakes the forwarding task, which moves the
 //! queued requests into the event queue.
 
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -45,6 +48,9 @@ pub struct FfiGate {
   gate: AskGate,
   /// What each forwarded ticket asks, for a refusal's message.
   asked: Rc<RefCell<BTreeMap<u32, String>>>,
+  /// Ends the forwarding task (the sink is gone).
+  closed: Rc<Cell<bool>>,
+  wake: Rc<Notify>,
 }
 
 impl FfiGate {
@@ -61,9 +67,15 @@ impl FfiGate {
     gate.set_notify(move || notify.notify_one());
     let source = gate.clone();
     let texts = asked.clone();
+    let closed = Rc::new(Cell::new(false));
+    let ended = closed.clone();
+    let woken = wake.clone();
     tokio::task::spawn_local(async move {
       loop {
-        wake.notified().await;
+        woken.notified().await;
+        if ended.get() {
+          break;
+        }
         for request in source.take_requests() {
           {
             let mut texts = texts.borrow_mut();
@@ -76,7 +88,12 @@ impl FfiGate {
         }
       }
     });
-    Self { gate, asked }
+    Self {
+      gate,
+      asked,
+      closed,
+      wake,
+    }
   }
 
   /// The shim answers requests from now on.
@@ -108,10 +125,13 @@ impl FfiGate {
     self.gate.set_timeout(timeout);
   }
 
-  /// The engine closes: everything pending is refused.
+  /// The engine or the sink closes: everything pending is refused, and
+  /// nothing more is forwarded.
   pub fn detach(&self) {
     self.gate.detach();
     self.asked.borrow_mut().clear();
+    self.closed.set(true);
+    self.wake.notify_one();
   }
 
   /// The gate every connection and network gets.

@@ -7,8 +7,15 @@ load WebRTC through plain FFI (`Deno.dlopen`), built with
 
 ## Surface
 
-One class, `Engine` (`new Engine("{}")`, disposed with `using` /
-`[Symbol.dispose]()`), and `buildId(out, cap)`. Every method is synchronous
+One class, `Engine`, and `buildId(out, cap)`. `new Engine("{}")` starts an
+engine thread of its own; `Engine.shared("{}")` is a handle on the
+process-wide engine (started by the first such handle, shared by every thread
+that asks: the main thread and its workers). Each handle is a *sink*: its own
+event queue and waker (`id()`), its own permission gate (attach and answer it
+per handle: each thread answers with its own permissions) and the connections
+and networks made through it, which other handles can't reach (`-9`).
+Disposing of a handle (`using` / `[Symbol.dispose]()`) closes what it made;
+the engine thread ends with its last handle. Every method is synchronous
 except `generateCertificate`, `networkCreate` and `wait` (Deno's blocking
 pool, a Promise). Disposing waits for those to settle.
 
