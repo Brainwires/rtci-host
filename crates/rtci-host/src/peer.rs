@@ -846,6 +846,11 @@ pub struct Core {
   /// generation (`addIceCandidate` with an empty candidate, or
   /// `a=end-of-candidates`).
   remote_gathered: bool,
+  /// The current gathering phase runs under the relay-only ICE transport
+  /// policy (`relay_only` when it started: the first gathering, or the ICE
+  /// restart that applied a `setConfiguration`). Its traffic to and from the
+  /// peer goes through TURN relays only (see [`Core::relay_path`]).
+  relay_generation: bool,
   /// The connection itself, for a shared-port network's routes.
   this: Weak<Peer>,
   /// The socket factory (every socket the connection opens).
@@ -2108,6 +2113,29 @@ impl Core {
     }
   }
 
+  /// Whether the engine's path from local address `local` may carry
+  /// traffic to and from the peer: any path, or under a relay-only
+  /// gathering phase (W3C webrtc-pc 4.2.2 `relay`: "The ICE Agent uses only
+  /// media relay candidates such as candidates passing through a TURN
+  /// server") only one from a TURN relay's address.
+  ///
+  /// The engine is not told the policy (this driver gathers for it), and an
+  /// ICE restart keeps the previous generation's selected pair in use until
+  /// the new generation selects one (RFC 8445 section 9, rtci's
+  /// `previous_media_path`), consent included. After `setConfiguration({
+  /// iceTransportPolicy: "relay" })` and the restart it causes, that pair is
+  /// a host or server-reflexive one, which the new policy rules out: without
+  /// this the connection went on over it, both sides answering its consent
+  /// checks, and never failed (WPT RTCConfiguration-iceTransportPolicy
+  /// "Changing iceTransportPolicy from \"all\" to \"relay\" causes an ICE
+  /// restart which should fail" timed out waiting for the answerer's
+  /// `failed`). Refused here, the pair loses consent on both sides, and the
+  /// peer fails as its PAC timer runs out.
+  fn relay_path(&self, local: SocketAddr) -> bool {
+    !self.relay_generation
+      || self.servers.iter().any(|s| s.relay == Some(local))
+  }
+
   /// Sends what the engine wants sent, through the socket or a TURN relay.
   fn flush_engine_writes(&mut self) -> bool {
     let mut progressed = false;
@@ -2120,6 +2148,9 @@ impl Core {
         if let Some(socket) = &self.mdns_socket {
           send_mdns(socket, &msg.message, local.ip());
         }
+        continue;
+      }
+      if !self.relay_path(local) {
         continue;
       }
       let tcp = msg.transport.transport_protocol == TransportProtocol::TCP;
@@ -2868,7 +2899,9 @@ impl Core {
           }
           return;
         }
-        if !self.tcp_links.get(&dg.from).is_some_and(|l| l.id == id) {
+        if !self.tcp_links.get(&dg.from).is_some_and(|l| l.id == id)
+          || self.relay_generation
+        {
           return;
         }
         if is_stun(&dg.data) {
@@ -2944,6 +2977,10 @@ impl Core {
         },
         message: dg.data,
       });
+      return;
+    }
+    // The peer straight on a socket: not a relayed path (`relay_path`).
+    if self.relay_generation {
       return;
     }
     let Some(endpoint) = self
@@ -3170,6 +3207,7 @@ impl Peer {
         dtls_state: String::new(),
         local_gathered: 0,
         remote_gathered: false,
+        relay_generation: false,
         checking_held: false,
         restart_masked: false,
         checking_since: None,
@@ -4225,6 +4263,8 @@ impl Peer {
         self.start_gathering();
         return;
       }
+      // The new generation's policy, for its paths as for its candidates.
+      core.relay_generation = core.options.relay_only;
       // The first gathering hasn't bound yet: it gathers under the current
       // policy and servers when it does.
       if core.binds_pending {
@@ -4277,6 +4317,7 @@ impl Peer {
         return;
       }
       core.gathering = GatherPhase::Running;
+      core.relay_generation = core.options.relay_only;
       core.binds_pending = true;
       core.events.push_back(JsEvent::IceGatheringState {
         state: "gathering".to_string(),

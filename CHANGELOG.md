@@ -136,6 +136,20 @@ in this crate's API (`Peer::create_data_channel` takes rtci's
   expansion or the path changes, the packetizer is made again on the same
   sequence numbers and timestamps.
 
+#### Fixed
+
+- A gathering phase under the relay-only ICE transport policy (the first
+  one, or the ICE restart a `setConfiguration({ iceTransportPolicy:
+  "relay" })` causes) sends to and takes from the peer only through TURN
+  relays (W3C webrtc-pc 4.2.2). The engine, which is not told the policy,
+  keeps the previous generation's selected pair across an ICE restart until
+  the new one selects a pair (RFC 8445 section 9), with its consent checks;
+  after a switch to `relay` that host or server-reflexive pair carried the
+  connection on, so neither side ever failed (0.1.0 too, with rtci 0.3; WPT
+  RTCConfiguration-iceTransportPolicy timed out). That pair now loses
+  consent: the side that restarted, with no candidate, fails at once, and
+  the peer as its RFC 8863 PAC timer runs out.
+
 ### 0.1.0
 
 First release, tested with `rtci` 0.3.

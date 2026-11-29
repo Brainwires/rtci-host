@@ -2739,3 +2739,56 @@ async fn a_send_refused_for_its_size_lowers_the_path_limit() {
   a.close();
   b.close();
 }
+
+/// `setConfiguration({ iceTransportPolicy: "relay" })` on a connected peer,
+/// then the ICE restart it causes, without a TURN server (WPT
+/// RTCConfiguration-iceTransportPolicy "Changing iceTransportPolicy from
+/// "all" to "relay" causes an ICE restart which should fail, with no new
+/// candidates"). The restart gathers nothing, so `a` fails at once; and the
+/// host pair the engine keeps across a restart until the new generation
+/// selects one carries nothing more either way, which is what makes `b`
+/// lose consent on it and fail too (as its PAC timer runs out, too long for
+/// this test). Before, both sides went on answering that pair's consent
+/// checks: `b` stayed connected and the data still flowed.
+#[tokio::test]
+async fn a_restart_into_the_relay_policy_leaves_the_host_pair() {
+  let (a, b, id, _ea, eb) = connect(reliable()).await;
+  let rid = eb
+    .iter()
+    .find_map(|e| match e {
+      JsEvent::DataChannelOpen { channel, .. } => Some(*channel),
+      _ => None,
+    })
+    .unwrap();
+  let (mut ea, mut eb) = (Vec::new(), Vec::new());
+
+  a.set_ice_servers(Vec::new(), true, None);
+  let offer = a.create_offer(true).unwrap();
+  a.set_local_description("offer", offer).unwrap();
+  wait_for(&a, &mut ea, gathered).await;
+  let (_, sdp) = a.local_description().unwrap();
+  assert!(!sdp.contains("a=candidate:"), "no candidate: {sdp}");
+  let op = b.set_remote_description("offer", sdp).unwrap();
+  op_outcome(&b, op).unwrap();
+  let answer = b.create_answer().unwrap();
+  b.set_local_description("answer", answer).unwrap();
+  wait_for(&b, &mut eb, gathered).await;
+  let (_, sdp) = b.local_description().unwrap();
+  assert!(sdp.contains("a=end-of-candidates"), "{sdp}");
+  let op = a.set_remote_description("answer", sdp).unwrap();
+  op_outcome(&a, op).unwrap();
+  let failed = |e: &JsEvent| matches!(e, JsEvent::IceConnectionState { state } if state == "failed");
+  wait_for(&a, &mut ea, failed).await;
+
+  let _ = a.send(id, true, b"from a, relay only");
+  let _ = b.send(rid, true, b"from b");
+  let (mut la, mut lb) = (Vec::new(), Vec::new());
+  tokio::join!(
+    events_for(&a, &mut la, Duration::from_secs(3)),
+    events_for(&b, &mut lb, Duration::from_secs(3)),
+  );
+  assert!(messages(&la).is_empty(), "a got {:?}", messages(&la));
+  assert!(messages(&lb).is_empty(), "b got {:?}", messages(&lb));
+  a.close();
+  b.close();
+}
