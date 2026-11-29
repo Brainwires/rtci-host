@@ -149,6 +149,64 @@ Calls fail with `rtci_host::Error { kind, message }`; `ErrorKind` names the
 W3C exception (`TypeError`, `InvalidStateError`, ..., `NotCapable` for a
 gate refusal). Each front end maps it to its own error classes.
 
+## Using WebRTC on Dodo via rtci-ffi
+
+A Deno runtime without built-in WebRTC (Dodo, stock Deno) gets the W3C API
+from the `rtci-ffi` library and its JavaScript shim, `rtci_webrtc.js`
+([`js/`](js/README.md)), with no runtime changes. The same shim runs on the
+Denext-Deno fork.
+
+```ts
+import { install } from "./js/mod.ts";
+await install();
+const pc = new RTCPeerConnection();
+```
+
+```sh
+deno run --unstable-ffi \
+  --allow-ffi=/abs/path/rtci_ffi.<target>.<so|dylib|dll> \
+  --allow-read=/abs/path/rtci_ffi.<target>.<so|dylib|dll>,/abs/path/rtci_ffi.<target>.<so|dylib|dll>.sha256 \
+  --allow-net=... app.ts
+```
+
+Data channels work today; media, a standalone `RTCIceTransport`, encoded
+transforms and transferring channels throw `NotSupportedError` until later
+steps ([`js/README.md`](js/README.md) lists them, and the differences from a
+built-in WebRTC).
+
+### Security
+
+- **Built in (the Denext-Deno fork):** network access by the WebRTC engine is
+  checked against the runtime's permissions at every bind, connect, first
+  send to a new address and DNS lookup, in the same process and by the same
+  code as `Deno.connect`. Inbound datagrams from any address still reach
+  ICE, which authenticates STUN before acting on it.
+- **Library (`rtci-ffi`):**
+  - `--allow-ffi=<path>` grants that library full native rights: it can open
+    any socket, read any file, and ignore the gate. The runtime cannot
+    contain it.
+  - The shipped library enforces the runtime's net permissions
+    cooperatively. It asks the shim before every bind, connect, DNS lookup
+    and first send to a new address, and it denies when the shim doesn't
+    answer.
+  - This holds only for the unmodified library built from the published
+    source. Verify its checksum: a `.sha256` is published with each release,
+    the shim refuses a library whose bytes don't match it (or the `sha256`
+    you pin in code, which is stronger: a file beside the library can be
+    replaced with it), and it refuses a library whose `buildId()` doesn't
+    match its own version.
+  - A modified library, or a script that loads the library without the shim
+    (calling `Engine` directly and never attaching a gate), gets deny-all by
+    default. But a modified library can do anything.
+  - The gate's correctness also depends on the shim's JavaScript, which runs
+    with the app's privileges. App code can call `engine.gateAnswer(…, true)`
+    itself, so the gate guards against the library reaching places the
+    *user's flags* forbid, **not** against the app.
+- **Scoping:** use `--allow-ffi=/abs/path/rtci_ffi.<target>.<ext>` and never
+  bare `--allow-ffi`. `--unstable-ffi` is required.
+- **Stronger isolation** (the library in a separate process under a kernel
+  policy) is out of scope here. The shim is not a sandbox.
+
 ## Status
 
 Pre-1.0 and not externally audited. Tested with `rtci` 0.2.

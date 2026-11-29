@@ -66,6 +66,15 @@ First release, tested with `rtci` 0.2.
   for front ends that want a refusal to fail the constructor).
 - `Proto::as_str`, `Direction::as_str`, `ReachKind::as_str`.
 
+- `rtci_webrtc.js` (`js/`): the W3C WebRTC API over `rtci-ffi` for a Deno
+  runtime without built-in WebRTC, on the Denext-Deno fork's shared W3C
+  factories (vendored): `install({ replace, prompt })` / `load()`, the
+  transport over `Engine` (waker, drain, ref/unref, two-phase operations),
+  the permission gate over `Deno.permissions` (`net-connect` / `net-listen`
+  probed, `net` otherwise), and a checksum and `buildId()` check before and
+  after opening the library. Data channels only; media, encoded transforms
+  and transfer throw `NotSupportedError`.
+
 #### Changed (breaking for code written against the first extraction)
 
 - `Peer::set_remote_description` and `Peer::add_ice_candidate` return

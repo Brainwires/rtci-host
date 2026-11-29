@@ -1,0 +1,142 @@
+# rtci_webrtc.js: the W3C WebRTC API over rtci-ffi
+
+The JavaScript shim (front end B) that gives a Deno runtime without built-in
+WebRTC (Dodo, stock Deno) `RTCPeerConnection`, `RTCDataChannel` and the rest of
+the W3C API, over the [`rtci-ffi`](../crates/rtci-ffi) library through plain
+FFI. The same shim runs on the Denext-Deno fork, which has WebRTC built in
+(front end A); there `install({ replace: true })` swaps this one in.
+
+The W3C code is not written here: `vendor/` holds the fork's factories
+(`createWebRtc(transport, env)` and its siblings), copied by
+`tools/sync_vendor.ts` (`vendor/VENDORED.md`). The shim supplies their two
+inputs:
+
+| File               | What                                                                           |
+| ------------------ | ------------------------------------------------------------------------------ |
+| `mod.ts`           | `install()` / `load()`: opens the library, builds the API, defines the globals |
+| `library.ts`       | checksum before `dlopen`, `buildId()` after                                    |
+| `transport_ffi.ts` | the `transport`: the ops over `Engine`, the waker, the drain, ref/unref        |
+| `events.ts`        | the drain batch format                                                         |
+| `gate.ts`          | answers the engine's `gaterequest`s from `Deno.permissions`                    |
+| `env.ts`           | the `env`: public globals, vendored primordials and webidl; `DELTAS`           |
+| `errors.ts`        | error codes to front end A's exception classes                                 |
+
+```ts
+import { install } from "./js/mod.ts";
+
+const webrtc = await install(); // or install({ prompt: false, replace: true })
+const pc = new RTCPeerConnection();
+const channel = pc.createDataChannel("chat");
+// ...
+webrtc.dispose(); // closes every connection, removes the globals
+```
+
+`install(options)`:
+
+- `replace` (default `false`): replace globals that already exist.
+- `prompt` (default `true`): ask the user when a permission is `prompt`; `false`
+  allows only what is granted.
+- `sha256`: the library's SHA-256, pinned in code (wins over the `.sha256`
+  file). `integrity: "if-present"` accepts a library with no checksum.
+- `bindings`: the generated `rtci_ffi.ts` (default
+  `crates/rtci-ffi/bindings/rtci_ffi.ts`); the library sits beside it.
+- `wake: "poll"`: poll the engine instead of the thread-safe callback.
+- `logLevel`: the engine's log level at start.
+
+`load(options)` builds the same API without touching any global
+(`api.classes.RTCPeerConnection`, `api.webrtc` for `Deno.webrtc`).
+
+## What works
+
+Data channels: every op of `rtci-ffi` B1.
+
+| Op (`op_webrtc_*`)                                                                                                                                                                                                                          | Over                                                                    |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| `pc_create`, `pc_close`, `pc_create_offer`, `pc_create_answer`, `pc_set_local_description`, `pc_descriptions`, `pc_set_ice_servers`, `pc_get_stats`, `pc_selected_pair`, `pc_ice_selected_pair`, `pc_create_data_channel`, `pc_next_events` | `Engine.pc*`, events from the drain                                     |
+| `pc_set_remote_description`, `pc_add_ice_candidate`                                                                                                                                                                                         | `Engine.pc*`; 0 is done, an operation id resolves on its `opdone` event |
+| `dc_send`, `dc_close`, `dc_id`, `dc_set_low_threshold`                                                                                                                                                                                      | `Engine.dc*`                                                            |
+| `generate_certificate`, `certificate_to_pem`, `certificate_from_pem`, `certificate_drop`                                                                                                                                                    | `Engine.*Certificate*`                                                  |
+| `capabilities`, `fake_media_devices`, `set_log_level`                                                                                                                                                                                       | `Engine.*`                                                              |
+| `network_create`, `network_addresses`, `network_tcp_addresses`, `network_close`                                                                                                                                                             | `Engine.network*` (a synchronous `networkCreate` only, see below)       |
+| `pc_set_negotiation_options`                                                                                                                                                                                                                | the defaults only (`negotiate`, `false`)                                |
+| `pc_transceivers`                                                                                                                                                                                                                           | `[]` (no media yet)                                                     |
+
+## What doesn't yet (NotSupportedError)
+
+Each throws a `DOMException` `NotSupportedError` naming its step:
+
+- **B3, media:** `ice_*` (a standalone `RTCIceTransport`), `pc_add_transceiver`,
+  `pc_attach_track`, `receiver_*` (but `receiver_transform`), `sender_*` (but
+  `sender_write_frame_at`), `transceiver_*`; `navigator.mediaDevices` is not
+  installed. A remote offer with media sections gets no transceivers.
+- **B4, workers and transforms:** `receiver_transform`, `sender_write_frame_at`
+  (WebRTC Encoded Transform, and SFrame over it; their globals are not
+  installed), transferring an `RTCDataChannel` (`05_transfer.js`), one engine
+  shared by workers (today each worker that installs the shim gets its own
+  engine).
+
+## Known differences from the built-in front end
+
+`DELTAS` in `env.ts` lists them (plan section 11, item 10):
+
+- `isTrusted` is `false` on every event the shim fires.
+- `markNotSerializable` is a no-op: `structuredClone()` of an
+  `RTCSessionDescription`, `RTCIceCandidate`, `RTCError`, `RTCStatsReport`,
+  `RTCIceCandidatePair` or `RTCRtp*` object copies it instead of throwing a
+  `DataCloneError`.
+- No host-object brand: `RTCCertificate` is not Serializable and
+  `RTCDataChannel` not Transferable (`postMessage(dc, [dc])` throws a
+  `DataCloneError`).
+- The isolated IdP worker (WebRTC Identity) needs `Worker`'s `deno.permissions`
+  (`--unstable-worker-options`); without it the IdP fails with
+  `idp-load-failure`, never in a worker with the app's permissions. The proxy
+  runs from a `blob:` URL.
+- `fetch`, `Worker`, `crypto`, timers, streams, events are the globals as they
+  were at install; primordials are captured at install too.
+- The factories' timers are ordinary timers (`deno test`'s op sanitizer sees
+  them).
+- Text messages are decoded with `ignoreBOM`.
+- Received payloads are copied once (the drain) and each event is JSON.
+
+## The permission gate
+
+The library asks the shim before every bind, connect, DNS lookup and first send
+to a new address, as `gaterequest` events on handle 0:
+
+1. The engine starts lazily, on the first op that needs it; `gateAttach()` comes
+   before any connection exists (an unattached gate's refusal is cached for the
+   connection's life).
+2. The waker wakes JavaScript; the transport drains, and for each request builds
+   the descriptor: `net-connect` / `net-listen` on the Denext-Deno fork (probed
+   once), `net` on Dodo and stock Deno; `sys` `networkInterfaces` for
+   `interfaces`; IPv6 hosts bracketed, the port left out for an ephemeral bind.
+3. `Deno.permissions.querySync`; a `prompt` state is `requestSync`'d unless
+   `prompt: false`. A resolved ICE server is allowed when its IP is not denied
+   and the IP or its name is granted.
+4. `engine.gateAnswer(ticket, allow, state)`. Anything but `granted`, and any
+   exception, is a refusal. A request the shim never answers is refused by the
+   engine after 10 s.
+
+With rtci-host's asynchronous gate the engine waits for the answer (nothing is
+sent or bound before it); with the synchronous one of rtci-host 0.1 the first
+ask for an address was refused and the answer served the next try.
+
+## Tests
+
+```sh
+cd js
+deno task test:unit        # no library needed: fake engine, gate, drain, errors, vendored factories
+deno task check            # type-check
+deno task vendor:check /path/to/fork   # the vendored files match the fork
+
+# Over the real library (build it first: crates/rtci-ffi/README.md):
+deno task checksum
+deno test --unstable-ffi \
+  --allow-ffi=$PWD/../crates/rtci-ffi/bindings/ \
+  --allow-read=$PWD/../crates/rtci-ffi/bindings/,$PWD/../crates/rtci-ffi/Cargo.toml \
+  --allow-net=127.0.0.1 --allow-sys=networkInterfaces --no-prompt \
+  tests/loopback_test.ts
+# and with no net permission (the "nothing connects" case):
+deno test --unstable-ffi --allow-ffi=$PWD/../crates/rtci-ffi/bindings/ \
+  --allow-read=$PWD/../crates/rtci-ffi/bindings/ --no-prompt tests/loopback_test.ts
+```
