@@ -1,4 +1,4 @@
-// Copyright 2018-2026 the Deno authors. MIT license.
+// Copyright 2026 Brainwires. MIT OR Apache-2.0.
 
 //! The driver end to end, without V8: two peer connections on loopback.
 

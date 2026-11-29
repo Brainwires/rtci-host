@@ -1,4 +1,4 @@
-// Copyright 2018-2026 the Deno authors. MIT license.
+// Copyright 2026 Brainwires. MIT OR Apache-2.0.
 
 //! The engine's log level (`Deno.webrtc.setLogLevel`): which records of the
 //! `rtci` crates a host's logger shows.

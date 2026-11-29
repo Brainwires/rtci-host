@@ -1,4 +1,4 @@
-// Copyright 2018-2026 the Deno authors. MIT license.
+// Copyright 2026 Brainwires. MIT OR Apache-2.0.
 
 //! The fake capture devices of `navigator.mediaDevices`, there only under
 //! `DENO_FAKE_MEDIA_DEVICES=1` (Chrome's `--use-fake-device-for-media-stream`
