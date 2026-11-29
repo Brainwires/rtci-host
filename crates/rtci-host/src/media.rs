@@ -269,9 +269,14 @@ pub(crate) struct FactorPacer {
   waiting_since: Option<Instant>,
   /// Whether packets of negotiated streams are paced now.
   paced: bool,
-  /// What the engine pacer holds, oldest first (its queue is a FIFO): when
-  /// each packet was written, and its bits.
-  held: VecDeque<(Instant, f64)>,
+  /// What the engine pacer holds, per SSRC in the order written: each
+  /// packet's sequence number, when it was written, and its bits. Per SSRC
+  /// because the engine pacer (rtci 0.4) shares its queue among the streams
+  /// by priority (RFC 8835 section 4.1): packets of different streams leave
+  /// interleaved, not in the order written, while each stream's leave in
+  /// its own order (a retransmission without RTX goes ahead of new media,
+  /// so a released packet is looked up by its sequence number).
+  held: HashMap<u32, VecDeque<(u16, Instant, f64)>>,
   /// The bits in `held`.
   held_bits: f64,
   /// The latest instant handed in.
@@ -312,7 +317,7 @@ impl FactorPacer {
       last_feedback: None,
       waiting_since: None,
       paced: true,
-      held: VecDeque::new(),
+      held: HashMap::new(),
       held_bits: 0.0,
       now: None,
       estimate_reported: false,
@@ -391,7 +396,12 @@ impl FactorPacer {
       return UNPACED_BITRATE;
     }
     let paced = self.estimate * PACING_FACTOR;
-    let (Some(&(oldest, _)), Some(now)) = (self.held.front(), self.now) else {
+    let oldest = self
+      .held
+      .values()
+      .filter_map(|queue| queue.front().map(|&(_, written, _)| written))
+      .min();
+    let (Some(oldest), Some(now)) = (oldest, self.now) else {
       return paced;
     };
     let left = QUEUE_TIME_LIMIT
@@ -437,10 +447,39 @@ impl FactorPacer {
     }
   }
 
+  /// A packet the engine pacer released: its entry leaves `held`. One that
+  /// was never held (padding the pacer made) changes nothing.
+  fn released(&mut self, ssrc: u32, sequence_number: u16) {
+    let Some(queue) = self.held.get_mut(&ssrc) else {
+      return;
+    };
+    let Some(at) = queue.iter().position(|&(seq, _, _)| seq == sequence_number)
+    else {
+      return;
+    };
+    let Some((_, _, bits)) = queue.remove(at) else {
+      return;
+    };
+    if queue.is_empty() {
+      self.held.remove(&ssrc);
+    }
+    self.held_bits = if self.held.is_empty() {
+      0.0
+    } else {
+      (self.held_bits - bits).max(0.0)
+    };
+  }
+
   /// The engine pacer's target rate.
   #[cfg(test)]
   pub(crate) fn target_bitrate(&self) -> f64 {
     self.pacer.pacer().target_bitrate()
+  }
+
+  /// The bits [`held`](Self::held) counts.
+  #[cfg(test)]
+  pub(crate) fn held_bits(&self) -> f64 {
+    self.held_bits
   }
 }
 
@@ -494,10 +533,12 @@ impl rtci::sansio::Protocol<TaggedPacket, TaggedPacket, ()> for FactorPacer {
 
   fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
     let Packet::Rtp(rtp) = &msg.message.packet else {
-      // RTCP: the engine's pacer passes it straight on.
+      // RTCP: the engine's pacer passes it straight on (and takes the
+      // carriers meant for it, the streams' priorities among them).
       return self.pacer.handle_write(msg);
     };
     let bytes = rtp.marshal_size();
+    let (ssrc, sequence_number) = (rtp.header.ssrc, rtp.header.sequence_number);
     if !self.is_negotiated(rtp.header.ssrc) {
       self.passed.push_back(msg);
       return Ok(());
@@ -524,9 +565,11 @@ impl rtci::sansio::Protocol<TaggedPacket, TaggedPacket, ()> for FactorPacer {
     } else {
       self.refusing = false;
       let bits = (bytes * 8) as f64;
-      self
-        .held
-        .push_back((self.now.unwrap_or_else(Instant::now), bits));
+      self.held.entry(ssrc).or_default().push_back((
+        sequence_number,
+        self.now.unwrap_or_else(Instant::now),
+        bits,
+      ));
       self.held_bits += bits;
       self.apply_rate();
     }
@@ -537,14 +580,8 @@ impl rtci::sansio::Protocol<TaggedPacket, TaggedPacket, ()> for FactorPacer {
     // What the engine pacer releases was written before anything still let
     // through here.
     if let Some(out) = self.pacer.poll_write() {
-      if matches!(out.message.packet, Packet::Rtp(_))
-        && let Some((_, bits)) = self.held.pop_front()
-      {
-        self.held_bits = if self.held.is_empty() {
-          0.0
-        } else {
-          (self.held_bits - bits).max(0.0)
-        };
+      if let Packet::Rtp(rtp) = &out.message.packet {
+        self.released(rtp.header.ssrc, rtp.header.sequence_number);
         self.apply_rate();
       }
       return Some(out);
@@ -3311,6 +3348,72 @@ mod factor_pacer_tests {
     p.handle_timeout(stopped).unwrap();
     assert_eq!(drain(&mut p), 10 - third);
     assert_eq!(write(&mut p, stopped, SSRC, 10), 10);
+  }
+
+  // rtci 0.4's pacer interleaves the streams waiting in it (by priority,
+  // RFC 8835 section 4.1) instead of releasing them in the order written:
+  // what this pacer counts as held stays the bits of the packets still in
+  // it, whichever stream's leave first, so the backlog rate is right.
+  #[test]
+  fn counts_what_it_holds_when_streams_interleave() {
+    const OTHER: u32 = 5678;
+    fn sized(now: Instant, ssrc: u32, seq: u16, len: usize) -> TaggedPacket {
+      let mut packet = rtp(now, ssrc, seq);
+      if let Packet::Rtp(rtp) = &mut packet.message.packet {
+        rtp.payload = Bytes::from(vec![0u8; len]);
+      }
+      packet
+    }
+    let bits = |ssrc: u32, seq: u16| {
+      let len = if ssrc == SSRC { 1000 } else { 300 };
+      match &sized(Instant::now(), ssrc, seq, len).message.packet {
+        Packet::Rtp(rtp) => (rtp.marshal_size() * 8) as f64,
+        _ => unreachable!("an RTP packet"),
+      }
+    };
+    let mut p = pacer();
+    p.bind_local_stream(&twcc_stream(SSRC));
+    p.bind_local_stream(&twcc_stream(OTHER));
+    let start = Instant::now();
+    let mut waiting: Vec<(u32, u16)> = Vec::new();
+    for seq in 0..40 {
+      p.handle_write(sized(start, SSRC, seq, 1000)).unwrap();
+      waiting.push((SSRC, seq));
+    }
+    for seq in 0..40 {
+      p.handle_write(sized(start, OTHER, seq, 300)).unwrap();
+      waiting.push((OTHER, seq));
+    }
+    let mut now = start;
+    let mut order = Vec::new();
+    while !waiting.is_empty() {
+      p.handle_read(twcc(now, None)).unwrap();
+      p.handle_timeout(now).unwrap();
+      while let Some(out) = p.poll_write() {
+        if let Packet::Rtp(rtp) = out.message.packet {
+          let id = (rtp.header.ssrc, rtp.header.sequence_number);
+          waiting.retain(|w| *w != id);
+          order.push(rtp.header.ssrc);
+        }
+      }
+      let expected: f64 = waiting.iter().map(|&(s, q)| bits(s, q)).sum();
+      assert!(
+        (p.held_bits() - expected).abs() < 1.0,
+        "holds {} bits, {} wait",
+        p.held_bits(),
+        expected
+      );
+      if waiting.is_empty() {
+        break;
+      }
+      now = p.poll_timeout().expect("a release is due").max(now);
+    }
+    assert_eq!(p.held_bits(), 0.0);
+    // Each stream left in its own order; the other stream started before
+    // the first had gone (they shared the path).
+    let first_other = order.iter().position(|s| *s == OTHER).unwrap();
+    let last_first = order.iter().rposition(|s| *s == SSRC).unwrap();
+    assert!(first_other < last_first, "interleaved: {order:?}");
   }
 
   // A packet written while the held ones haven't gone yet waits behind them,
