@@ -1534,11 +1534,16 @@ impl Core {
     None
   }
 
-  /// RFC 8445 section 8.1.2 / RFC 8838 section 8: with gathering complete
-  /// on both sides, a check list that has no pair at all (no local
-  /// candidate, under a relay-only policy without a TURN server, or no
-  /// remote one) can never succeed, so ICE is `failed` rather than left
-  /// `checking` until the timeout.
+  /// W3C webrtc-pc 5.6.4 "failed" ("either zero local candidates were
+  /// gathered or the PAC timer has expired"): with gathering complete on
+  /// both sides and no local candidate at all (a relay-only policy without
+  /// a TURN server), nothing can ever connect, so ICE is `failed` rather
+  /// than left `checking` until the timeout.
+  ///
+  /// A connection with local candidates and none from the remote side is
+  /// left to the engine: the peer, which has ours, can still check us and
+  /// form a peer-reflexive pair, and rtci 0.3's RFC 8863 PAC timer holds the
+  /// check list (39.5 s with the defaults) for that check before failing it.
   fn fail_without_pairs(&mut self) {
     if self.failed
       || self.gathering != GatherPhase::Complete
@@ -1549,8 +1554,6 @@ impl Core {
     }
     if self.local_gathered == 0 {
       self.fail("no local candidates, and gathering is complete");
-    } else if !self.remote_known {
-      self.fail("the remote side signalled no candidates");
     }
   }
 

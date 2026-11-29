@@ -1020,19 +1020,14 @@ async fn mdns_host_candidates_resolve_between_peers() {
   wait_for(&b, &mut eb, gathered).await;
   let (_, sdp) = b.local_description().unwrap();
   // B's literal host candidates are left out, so A only reaches B as the
-  // peer-reflexive source of B's checks to the name it resolved. So is the
-  // answer's `a=end-of-candidates`, as from a peer that trickles its
-  // candidates and hasn't finished: told that a peer with no candidate is
-  // done, A fails its empty check list at once (the driver's
-  // `fail_without_pairs`, and the engine's checklist failure at
-  // end-of-candidates, RFC 8838 section 8), and whether B's first check
-  // reaches A before that is a race (won with the 0.22.0+brainwires.5
-  // engine, which had no checklist failure; rtci 0.1's RFC 8445 check list
-  // added it).
-  let answer: String = without(&sdp, |l| l.contains("typ host"))
-    .split_inclusive('\n')
-    .filter(|l| l.trim_end() != "a=end-of-candidates")
-    .collect();
+  // peer-reflexive source of B's checks to the name it resolved. The
+  // answer keeps its `a=end-of-candidates`: A, told that a peer with no
+  // candidate A can use is done, holds its empty check list for the RFC
+  // 8863 PAC timer (rtci 0.3) and B's check fills it. rtci 0.1 and 0.2
+  // failed the list at once there (and so did the driver's
+  // `fail_without_pairs`), so this test used to drop the line to avoid
+  // racing B's first check against that failure.
+  let answer = without(&sdp, |l| l.contains("typ host"));
   a.set_remote_description("answer", answer).unwrap();
   wait_for(&a, &mut ea, opened).await;
   wait_for(&b, &mut eb, opened).await;
