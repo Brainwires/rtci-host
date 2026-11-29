@@ -2860,7 +2860,12 @@ impl Peer {
       // WebKit and Firefox refuse the RFC 9143 / RFC 9429 section 5.2.1 form
       // ("rtcp-mux must be enabled when BUNDLE is enabled."), and this side
       // offers to browsers.
-      .with_bundle_only_sections_in_browser_form(true);
+      .with_bundle_only_sections_in_browser_form(true)
+      // An app that never relays the peer's end-of-candidates (the common
+      // `if (e.candidate) pc.addIceCandidate(e.candidate)`) still reaches
+      // `failed` once the RFC 8863 PAC timer runs out, as Chrome, Safari and
+      // Firefox do, instead of staying `disconnected` for ever.
+      .with_ice_failed_without_end_of_candidates(true);
     if let Some(net) = net {
       settings = settings.with_lite(net.ice_lite);
       if let Some((disconnected, failed, keep_alive)) = net.ice_timeouts {
