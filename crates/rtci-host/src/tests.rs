@@ -2676,3 +2676,66 @@ fn extmap_lines_name_absolute_uris() {
   assert!(!absolute("4 urn:ietf:params:rtp-hdrext:encrypt bogus"));
   assert!(!absolute("5 1bad:scheme"));
 }
+
+// rtci 0.4's `handle_datagram_too_big`: a send refused for its size on the
+// selected pair reaches the engine (RFC 6347 4.1.1.1, RFC 9147 section
+// 4.4), which takes it and reports `OnPathMtuExceeded`; the connection's
+// RTP is then cut for the path (a refused send names no MTU: IPv4's 576,
+// so 548-byte datagrams). A report for another path is ignored, and the
+// data channel still carries messages afterwards.
+#[tokio::test]
+async fn a_send_refused_for_its_size_lowers_the_path_limit() {
+  use rtci::shared::TransportContext;
+  use rtci::shared::TransportProtocol;
+
+  let (a, b, id, mut ea, mut eb) = connect(reliable()).await;
+  let rid = eb
+    .iter()
+    .find_map(|e| match e {
+      JsEvent::DataChannelOpen { channel, .. } => Some(*channel),
+      _ => None,
+    })
+    .unwrap();
+  let (local, remote) = a.selected_for_tests().expect("a selected pair");
+  let srtp_like = [0x80u8; 1300];
+  {
+    let mut core = a.core.borrow_mut();
+    // Off the media path: the engine ignores it.
+    let elsewhere: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    core.datagram_too_big_for_test(
+      TransportContext {
+        local_addr: local,
+        peer_addr: elsewhere,
+        ecn: None,
+        transport_protocol: TransportProtocol::UDP,
+      },
+      &srtp_like,
+    );
+    core.collect_events(std::time::Instant::now());
+    assert_eq!(core.media.path_datagram_limit, None);
+    core.datagram_too_big_for_test(
+      TransportContext {
+        local_addr: local,
+        peer_addr: remote,
+        ecn: None,
+        transport_protocol: TransportProtocol::UDP,
+      },
+      &srtp_like,
+    );
+    core.collect_events(std::time::Instant::now());
+    let expected = if remote.is_ipv6() {
+      1280 - 48
+    } else {
+      576 - 28
+    };
+    assert_eq!(core.media.path_datagram_limit, Some(expected));
+  }
+  a.send(id, true, "after the report".as_bytes()).unwrap();
+  b.send(rid, true, "and back".as_bytes()).unwrap();
+  let got_b = wait_messages(&b, &mut eb, 1).await;
+  assert_eq!(got_b[0], (true, b"after the report".to_vec()));
+  let got_a = wait_messages(&a, &mut ea, 1).await;
+  assert_eq!(got_a[0], (true, b"and back".to_vec()));
+  a.close();
+  b.close();
+}

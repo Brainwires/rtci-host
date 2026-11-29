@@ -75,8 +75,34 @@ use crate::error::ErrorKind;
 use crate::peer::Core;
 
 /// The MTU RTP packets are cut to (what browsers use; leaves room for SRTP,
-/// UDP, IP and a TURN header).
+/// UDP, IP and a TURN header), header extensions included: a sender's
+/// payloads are smaller by the octets the engine adds
+/// (`RTCRtpSender::max_packet_expansion`, RFC 7941 section 4.2.2), and by
+/// more once a path reported a smaller MTU ([`rtp_mtu`]).
 const RTP_MTU: usize = 1200;
+
+/// The most an SRTP packet adds to the RTP packet it protects: the
+/// authentication tag of the largest profile browsers negotiate
+/// (AEAD_AES_128_GCM / AEAD_AES_256_GCM, 16 octets; RFC 7714 section 15).
+const SRTP_MAX_OVERHEAD: usize = 16;
+
+/// The smallest MTU [`rtp_mtu`] cuts to: a payload of a few hundred octets
+/// still packetizes every codec, where a path report below the IPv4 minimum
+/// would leave none.
+const RTP_MTU_FLOOR: usize = 256;
+
+/// The size a sender's RTP packets are cut to by its packetizer, header
+/// included and the engine's extensions left out: [`RTP_MTU`], or what a
+/// datagram of `datagram_limit` octets (the path's, once reported) carries
+/// once SRTP has its tag, less `expansion`
+/// (`RTCRtpSender::max_packet_expansion`), so the RTP packet on the wire,
+/// extensions included, stays within both.
+fn rtp_mtu(datagram_limit: Option<usize>, expansion: usize) -> usize {
+  let mtu = datagram_limit.map_or(RTP_MTU, |limit| {
+    RTP_MTU.min(limit.saturating_sub(SRTP_MAX_OVERHEAD))
+  });
+  mtu.saturating_sub(expansion).max(RTP_MTU_FLOOR)
+}
 
 /// The engine's media configuration: every codec browsers negotiate (Opus,
 /// G.722, PCMU/PCMA, VP8, VP9, H.264, AV1, H.265, RTX), the default
@@ -1172,6 +1198,11 @@ pub struct SenderPacketizer {
   clock_rate: u32,
   /// The next frame's RTP timestamp.
   timestamp: u32,
+  /// The size the packetizer cuts to ([`rtp_mtu`]).
+  mtu: usize,
+  /// The packetizer's sequence numbers, kept when only the size changes,
+  /// so the SSRC's sequence goes on.
+  sequencer: Box<dyn rtci::rtp::sequence::Sequencer>,
   packetizer: Box<dyn Packetizer>,
 }
 
@@ -1450,6 +1481,22 @@ pub struct MediaState {
   /// When each inbound stream (by SSRC) last asked its sender for a key
   /// frame after a loss ([`KEY_FRAME_REQUEST_INTERVAL`]).
   pub loss_key_frame_requests: HashMap<u32, Instant>,
+  /// The largest datagram (UDP payload) the connection's path carries, the
+  /// smallest the engine reported (`OnPathMtuExceeded`); `None` until a
+  /// report. Senders' packets are cut for it ([`rtp_mtu`]).
+  pub path_datagram_limit: Option<usize>,
+}
+
+impl MediaState {
+  /// A path carries datagrams of at most `max_datagram` octets: never
+  /// raised (RFC 8201 section 4), as the engine's own estimate.
+  pub(crate) fn limit_datagrams(&mut self, max_datagram: usize) {
+    self.path_datagram_limit = Some(
+      self
+        .path_datagram_limit
+        .map_or(max_datagram, |limit| limit.min(max_datagram)),
+    );
+  }
 }
 
 /// How often a receiver whose stream lost a frame asks the sender for a key
@@ -2459,15 +2506,25 @@ impl Core {
       self.media.packetizers.remove(&key);
       return Ok(None);
     };
-    let needs_new = match self.media.packetizers.get(&key) {
-      Some(p) => {
-        p.ssrc != ssrc
-          || p.payload_type != codec.payload_type
-          || !p.mime_type.eq_ignore_ascii_case(&codec.rtp_codec.mime_type)
+    // What the engine adds to each packet changes with a negotiation (the
+    // extensions, the mid, the rids, RTX), and the size with a path report.
+    let mtu = rtp_mtu(
+      self.media.path_datagram_limit,
+      sender.max_packet_expansion(),
+    );
+    // `Some(kept)`: a new packetizer is needed; `kept` is the sequence and
+    // timestamp to go on with when only the size changed.
+    let renew = match self.media.packetizers.get(&key) {
+      Some(p)
+        if p.ssrc == ssrc
+          && p.payload_type == codec.payload_type
+          && p.mime_type.eq_ignore_ascii_case(&codec.rtp_codec.mime_type) =>
+      {
+        (p.mtu != mtu).then(|| Some((p.sequencer.clone_to(), p.timestamp)))
       }
-      None => true,
+      _ => Some(None),
     };
-    if needs_new {
+    if let Some(kept) = renew {
       let Some(payloader) = payloader_for(&codec.rtp_codec.mime_type) else {
         return Err(Error::new(
           ErrorKind::NotSupported,
@@ -2477,17 +2534,23 @@ impl Core {
           ),
         ));
       };
+      let (sequencer, timestamp) = kept.unwrap_or_else(|| {
+        let mut start = [0u8; 4];
+        let _ = aws_lc_rs::rand::fill(&mut start);
+        (
+          Box::new(rtci::rtp::sequence::new_random_sequencer()),
+          u32::from_le_bytes(start),
+        )
+      });
       let packetizer = rtci::rtp::packetizer::new_packetizer(
         now,
-        RTP_MTU,
+        mtu,
         codec.payload_type,
         ssrc,
         payloader,
-        Box::new(rtci::rtp::sequence::new_random_sequencer()),
+        sequencer.clone_to(),
         codec.rtp_codec.clock_rate,
       );
-      let mut start = [0u8; 4];
-      let _ = aws_lc_rs::rand::fill(&mut start);
       self.media.packetizers.insert(
         key,
         SenderPacketizer {
@@ -2495,7 +2558,9 @@ impl Core {
           payload_type: codec.payload_type,
           mime_type: codec.rtp_codec.mime_type.clone(),
           clock_rate: codec.rtp_codec.clock_rate,
-          timestamp: u32::from_le_bytes(start),
+          timestamp,
+          mtu,
+          sequencer,
           packetizer: Box::new(packetizer),
         },
       );
@@ -3071,6 +3136,41 @@ fn codec_params_json(c: &RTCRtpCodecParameters) -> serde_json::Value {
     obj.insert("payloadType".to_string(), c.payload_type.into());
   }
   v
+}
+
+#[cfg(test)]
+mod rtp_mtu_tests {
+  use super::*;
+
+  // RFC 7941 section 4.2.2: payloads are cut so that the RTP packet, with
+  // the extensions the engine adds, stays within the MTU; and within what
+  // a reported path carries once SRTP has its tag.
+  #[test]
+  fn packets_are_cut_for_the_extensions_and_the_path() {
+    assert_eq!(rtp_mtu(None, 0), RTP_MTU);
+    assert_eq!(rtp_mtu(None, 18), RTP_MTU - 18);
+    // A path larger than the default changes nothing.
+    assert_eq!(rtp_mtu(Some(1452), 18), RTP_MTU - 18);
+    // IPv6's minimum (1280 less IPv6 and UDP: 1232-byte datagrams).
+    assert_eq!(rtp_mtu(Some(1232), 18), 1232 - SRTP_MAX_OVERHEAD - 18);
+    // IPv4's minimum (576 less IPv4 and UDP).
+    assert_eq!(rtp_mtu(Some(548), 18), 548 - SRTP_MAX_OVERHEAD - 18);
+    // Never below the floor.
+    assert_eq!(rtp_mtu(Some(200), 18), RTP_MTU_FLOOR);
+  }
+
+  // A path's estimate only ever goes down (RFC 8201 section 4).
+  #[test]
+  fn a_path_report_never_raises_the_limit() {
+    let mut media = MediaState::default();
+    assert_eq!(media.path_datagram_limit, None);
+    media.limit_datagrams(1232);
+    assert_eq!(media.path_datagram_limit, Some(1232));
+    media.limit_datagrams(1400);
+    assert_eq!(media.path_datagram_limit, Some(1232));
+    media.limit_datagrams(548);
+    assert_eq!(media.path_datagram_limit, Some(548));
+  }
 }
 
 #[cfg(test)]

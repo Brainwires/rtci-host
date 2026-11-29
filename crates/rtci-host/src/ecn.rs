@@ -145,6 +145,22 @@ impl EcnUdpSocket {
   }
 }
 
+/// Whether a send was refused for the datagram's size (`EMSGSIZE`,
+/// Windows's `WSAEMSGSIZE`): the datagram is larger than the path or the
+/// interface carries, which the engine is told about
+/// (`RTCPeerConnection::handle_datagram_too_big`, RFC 6347 4.1.1.1 and RFC
+/// 9147 section 4.4). `quinn-udp`'s `try_send` and tokio's `try_send_to`
+/// both hand the error back (its `send` would swallow it).
+pub(crate) fn refused_for_size(error: &io::Error) -> bool {
+  #[cfg(unix)]
+  let code = Some(libc::EMSGSIZE);
+  #[cfg(windows)]
+  let code = Some(windows_sys::Win32::Networking::WinSock::WSAEMSGSIZE);
+  #[cfg(not(any(unix, windows)))]
+  let code = None::<i32>;
+  code.is_some() && error.raw_os_error() == code
+}
+
 fn to_quinn(ecn: EcnCodepoint) -> Option<quinn_udp::EcnCodepoint> {
   quinn_udp::EcnCodepoint::from_bits(ecn as u8)
 }
@@ -371,6 +387,22 @@ mod tests {
     let before = fragmentation(&socket);
     let _ = setup(&socket);
     assert_eq!(fragmentation(&socket), before);
+  }
+
+  // A send refused for its size is told apart from the other refusals: it
+  // is the one the engine is told about.
+  #[test]
+  fn a_send_refused_for_its_size_is_recognised() {
+    #[cfg(unix)]
+    let too_big = libc::EMSGSIZE;
+    #[cfg(windows)]
+    let too_big = windows_sys::Win32::Networking::WinSock::WSAEMSGSIZE;
+    #[cfg(any(unix, windows))]
+    assert!(refused_for_size(&io::Error::from_raw_os_error(too_big)));
+    assert!(!refused_for_size(&io::Error::from(
+      io::ErrorKind::WouldBlock
+    )));
+    assert!(!refused_for_size(&io::Error::other("too big")));
   }
 
   // A datagram to an address the socket can't send to (an ICE check to a

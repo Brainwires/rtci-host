@@ -881,6 +881,52 @@ pub struct Core {
   /// ([`simulcast_without_repeated_rids`]): `remoteDescription` shows the
   /// signalled one.
   remote_simulcast_lines: Vec<(String, String)>,
+  /// The beginnings of the last datagrams sent through a TURN relay, so a
+  /// TURN message the socket refused for its size can be traced to the
+  /// path the engine sent on ([`Core::relayed_too_big`]).
+  relayed_recent: VecDeque<RelayedWrite>,
+}
+
+/// How many relayed datagrams [`Core::relayed_recent`] remembers.
+const RELAYED_RECENT: usize = 16;
+
+/// How many octets of a relayed datagram [`RelayedWrite`] keeps: more than
+/// the 13 the engine needs to match a quote against a DTLS datagram it sent
+/// (RFC 8899 section 4.6.1), and enough to tell datagrams apart.
+const RELAYED_HEAD: usize = 32;
+
+/// A datagram the engine sent through a TURN relay: the relayed address it
+/// went from, the peer, and its first octets.
+struct RelayedWrite {
+  relay: SocketAddr,
+  peer: SocketAddr,
+  head: [u8; RELAYED_HEAD],
+  len: usize,
+}
+
+impl RelayedWrite {
+  fn head(&self) -> &[u8] {
+    &self.head[..self.len]
+  }
+}
+
+/// The newest of `recent` sent from `relay` whose first octets (13 at
+/// least, so a short match means nothing) the TURN message `message` holds.
+fn find_relayed<'a>(
+  recent: &'a VecDeque<RelayedWrite>,
+  relay: SocketAddr,
+  message: &[u8],
+) -> Option<&'a RelayedWrite> {
+  recent.iter().rev().find(|w| {
+    w.relay == relay
+      && w.len >= 13
+      && message.windows(w.len).any(|window| window == w.head())
+  })
+}
+
+/// RFC 7983 section 7: a first octet of 20 to 63 is DTLS.
+fn is_dtls(data: &[u8]) -> bool {
+  data.first().is_some_and(|b| (20..=63).contains(b))
 }
 
 /// One candidate of [`SelectedPair`], with the fields JavaScript needs to
@@ -2113,19 +2159,98 @@ impl Core {
           if let Ok(mut relay) = server.client.relay(local) {
             let _ = relay.create_permission(now, to);
           }
+        } else if !is_stun(&msg.message) {
+          self.remember_relayed(local, to, &msg.message);
         }
         continue;
       }
       // The codepoint the engine chose (ECT(1) on the RTP of a stream
       // that negotiated `ack ccfb`, with ECN on), per datagram.
-      if let Some(socket) = self.endpoint_for(local)
-        && let Err(e) =
-          socket.try_send_to_ecn(&msg.message, to, msg.transport.ecn)
+      let Some(socket) = self.endpoint_for(local) else {
+        continue;
+      };
+      if let Err(e) =
+        socket.try_send_to_ecn(&msg.message, to, msg.transport.ecn)
       {
         log::debug!("webrtc: send {local} -> {to}: {e}");
+        if crate::ecn::refused_for_size(&e) {
+          self.datagram_too_big(msg.transport, &msg.message);
+        }
       }
     }
     progressed
+  }
+
+  /// Tells the engine that a datagram it sent on `transport` was refused
+  /// for its size (RFC 6347 4.1.1.1, RFC 9147 section 4.4: the DTLS record
+  /// layer "MUST inform the upper layer protocol of the error"). The engine
+  /// takes it only for the path a transport sends DTLS on, cuts its DTLS
+  /// handshake records for it and reports `OnPathMtuExceeded`
+  /// (`collect_events`). A refused send names no MTU, so the engine assumes
+  /// the family's minimum (576 / 1280). Only a DTLS datagram is quoted: the
+  /// engine checks a quote against the DTLS datagrams it sent (RFC 8899
+  /// section 4.6.1), and with a checked quote SCTP lowers its packet size
+  /// too. An SRTP or STUN datagram goes unquoted (it would not match and the
+  /// report would be ignored), which still reaches the DTLS handshake and
+  /// the event, not SCTP.
+  fn datagram_too_big(&mut self, transport: TransportContext, datagram: &[u8]) {
+    let quoted = is_dtls(datagram).then_some(datagram);
+    let taken =
+      self
+        .pc
+        .handle_datagram_too_big(Instant::now(), transport, None, quoted);
+    log::debug!(
+      "webrtc: {} -> {}: a datagram was too big for the path{}",
+      transport.local_addr,
+      transport.peer_addr,
+      if taken {
+        ""
+      } else {
+        " (ignored by the engine)"
+      }
+    );
+  }
+
+  /// Remembers the first octets of a datagram the engine sent from a TURN
+  /// relay's address `relay` to `peer` (see [`Core::relayed_too_big`]).
+  fn remember_relayed(
+    &mut self,
+    relay: SocketAddr,
+    peer: SocketAddr,
+    datagram: &[u8],
+  ) {
+    let len = datagram.len().min(RELAYED_HEAD);
+    let mut head = [0; RELAYED_HEAD];
+    head[..len].copy_from_slice(&datagram[..len]);
+    if self.relayed_recent.len() == RELAYED_RECENT {
+      self.relayed_recent.pop_front();
+    }
+    self.relayed_recent.push_back(RelayedWrite {
+      relay,
+      peer,
+      head,
+      len,
+    });
+  }
+
+  /// The path and the beginning of the engine's datagram that a TURN
+  /// message `message` the socket refused for its size carried: the newest
+  /// datagram sent from `relay` whose first octets the message holds (in its
+  /// ChannelData or its Send indication's DATA attribute). `None` when the
+  /// message carried none of them (a refresh, a permission request).
+  fn relayed_too_big(
+    &self,
+    relay: SocketAddr,
+    message: &[u8],
+  ) -> Option<(TransportContext, Vec<u8>)> {
+    let sent = find_relayed(&self.relayed_recent, relay, message)?;
+    let transport = TransportContext {
+      local_addr: sent.relay,
+      peer_addr: sent.peer,
+      ecn: None,
+      transport_protocol: TransportProtocol::UDP,
+    };
+    Some((transport, sent.head().to_vec()))
   }
 
   /// Runs the STUN/TURN clients: their datagrams out, their results in.
@@ -2135,6 +2260,8 @@ impl Core {
     let mut relays: Vec<(String, SocketAddr, SocketAddr)> = Vec::new();
     let mut errors: Vec<(String, SocketAddr, String)> = Vec::new();
     let mut relayed_in: Vec<(SocketAddr, SocketAddr, BytesMut)> = Vec::new();
+    // TURN messages the socket refused for their size, by relayed address.
+    let mut too_big: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
     for server in &mut self.servers {
       while let Some(tx) = server.client.poll_write() {
         progressed = true;
@@ -2155,6 +2282,11 @@ impl Core {
               e.socket.try_send_to(&tx.message, tx.transport.peer_addr)
             {
               log::debug!("webrtc: STUN/TURN send: {err}");
+              if crate::ecn::refused_for_size(&err)
+                && let Some(relay) = server.relay
+              {
+                too_big.push((relay, tx.message.to_vec()));
+              }
             }
           }
         }
@@ -2263,6 +2395,14 @@ impl Core {
           ERROR_CODE_UNREACHABLE,
           e.to_string(),
         );
+      }
+    }
+    // A relayed datagram's TURN message too big for the path to the server
+    // is the relayed path's report: the engine matches it on the relayed
+    // address and the peer, and takes the TURN header off the MTU itself.
+    for (relay, message) in too_big {
+      if let Some((transport, head)) = self.relayed_too_big(relay, &message) {
+        self.datagram_too_big(transport, &head);
       }
     }
     for (url, base, text) in errors {
@@ -2495,6 +2635,23 @@ impl Core {
           if let Some(key) = self.key_for_receiver_index(index) {
             self.media.track_keys.insert(init.track_id.clone(), key);
           }
+        }
+        // The engine took a datagram-too-big report (`datagram_too_big`):
+        // its DTLS handshake and SCTP already keep to the new size; the
+        // RTP this crate packetizes keeps to it from the next frame
+        // (`MediaState::path_datagram_limit`). Not a W3C event, so nothing
+        // goes to JavaScript.
+        RTCPeerConnectionEvent::OnPathMtuExceeded {
+          path_mtu,
+          max_datagram,
+          validated,
+          ..
+        } => {
+          log::debug!(
+            "webrtc: path MTU {path_mtu} (datagrams of {max_datagram} bytes{})",
+            if validated { "" } else { ", unvalidated" }
+          );
+          self.media.limit_datagrams(max_datagram);
         }
         _ => {}
       }
@@ -3029,6 +3186,7 @@ impl Peer {
         mdns_token,
         engine_nat,
         remote_simulcast_lines: Vec::new(),
+        relayed_recent: VecDeque::new(),
       }),
       gate,
       ops: RefCell::new(VecDeque::new()),
@@ -4806,5 +4964,81 @@ impl Core {
   /// Test hook: how many peer routes are cached.
   pub(crate) fn route_count_for_test(&self) -> usize {
     self.routes.len()
+  }
+
+  /// Test hook: a send of `datagram` on `transport` was refused for its
+  /// size.
+  pub(crate) fn datagram_too_big_for_test(
+    &mut self,
+    transport: TransportContext,
+    datagram: &[u8],
+  ) {
+    self.datagram_too_big(transport, datagram);
+  }
+}
+
+#[cfg(test)]
+mod relayed_tests {
+  use super::*;
+
+  fn sent(
+    relay: SocketAddr,
+    peer: SocketAddr,
+    datagram: &[u8],
+  ) -> RelayedWrite {
+    let len = datagram.len().min(RELAYED_HEAD);
+    let mut head = [0; RELAYED_HEAD];
+    head[..len].copy_from_slice(&datagram[..len]);
+    RelayedWrite {
+      relay,
+      peer,
+      head,
+      len,
+    }
+  }
+
+  // A TURN message refused for its size is traced to the relayed datagram
+  // it carries (ChannelData: a 4-byte header, then the datagram) and so to
+  // the path the engine sent it on; a message carrying none of the
+  // remembered datagrams, or one from another relayed address, to none.
+  #[test]
+  fn a_refused_turn_message_names_the_relayed_datagram_it_carried() {
+    let relay: SocketAddr = "198.51.100.1:50000".parse().unwrap();
+    let other_relay: SocketAddr = "198.51.100.2:50000".parse().unwrap();
+    let peer_a: SocketAddr = "203.0.113.1:4000".parse().unwrap();
+    let peer_b: SocketAddr = "203.0.113.2:4000".parse().unwrap();
+    let dtls: Vec<u8> = (0..200u32).map(|i| (i * 7 + 23) as u8).collect();
+    let srtp: Vec<u8> = (0..300u32).map(|i| (i * 13 + 128) as u8).collect();
+    let mut recent = VecDeque::new();
+    recent.push_back(sent(relay, peer_a, &dtls));
+    recent.push_back(sent(relay, peer_b, &srtp));
+    let mut channel_data = vec![0x40, 0x00, 0x00, 0xc8];
+    channel_data.extend_from_slice(&dtls);
+    let found = find_relayed(&recent, relay, &channel_data).unwrap();
+    assert_eq!(found.peer, peer_a);
+    assert_eq!(found.head(), &dtls[..RELAYED_HEAD]);
+    assert!(is_dtls(found.head()));
+    let mut channel_data = vec![0x40, 0x01, 0x01, 0x2c];
+    channel_data.extend_from_slice(&srtp);
+    let found = find_relayed(&recent, relay, &channel_data).unwrap();
+    assert_eq!(found.peer, peer_b);
+    assert!(!is_dtls(found.head()));
+    assert!(find_relayed(&recent, other_relay, &channel_data).is_none());
+    assert!(
+      find_relayed(&recent, relay, &[0x40, 0, 0, 4, 1, 2, 3, 4]).is_none()
+    );
+  }
+
+  // Too short a datagram is not remembered usefully: a match of a few
+  // octets could be anything in the message.
+  #[test]
+  fn a_short_relayed_datagram_matches_nothing() {
+    let relay: SocketAddr = "198.51.100.1:50000".parse().unwrap();
+    let peer: SocketAddr = "203.0.113.1:4000".parse().unwrap();
+    let mut recent = VecDeque::new();
+    recent.push_back(sent(relay, peer, &[22, 254, 253]));
+    assert!(
+      find_relayed(&recent, relay, &[0x40, 0, 0, 3, 22, 254, 253]).is_none()
+    );
   }
 }
