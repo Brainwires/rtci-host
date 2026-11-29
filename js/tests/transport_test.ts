@@ -9,6 +9,7 @@ import {
 } from "@std/assert";
 import {
   createFfiTransport,
+  decodeJsonAndBytes,
   parseIceServerUrl,
   toJson,
   UNSUPPORTED,
@@ -261,13 +262,95 @@ Deno.test("transport: ops not in rtci-ffi yet throw NotSupportedError", () => {
     assertInstanceOf(e, DOMException);
     assertEquals(e.name, "NotSupportedError", name);
   }
-  // Defaults pass; anything else is media's (B3).
-  ops.op_webrtc_pc_set_negotiation_options(1, "negotiate", false);
-  assertThrows(
-    () => ops.op_webrtc_pc_set_negotiation_options(1, "require", false),
-    DOMException,
+  t.dispose();
+});
+
+Deno.test("transport: media ops pass JSON and bytes, and map results", () => {
+  const { fake, t, ops } = setup();
+  const pc = ops.op_webrtc_pc_create({});
+  fake.results.pcAddTransceiver = 3;
+  const init = {
+    kind: "audio",
+    track: { id: "t", label: "mic" },
+    direction: "sendrecv",
+    streams: ["s"],
+    sendEncodings: [],
+    codec: null,
+  };
+  assertEquals(ops.op_webrtc_pc_add_transceiver(pc, init), 3);
+  assertEquals(fake.calls.at(-1), ["pcAddTransceiver", pc, toJson(init)]);
+  fake.results.pcTransceivers = '[{"key":3,"kind":"audio","mid":null}]';
+  assertEquals(ops.op_webrtc_pc_transceivers(pc), [
+    { key: 3, kind: "audio", mid: null },
+  ]);
+  ops.op_webrtc_pc_attach_track(pc, 3, { id: "t2", label: "" }, ["s2"]);
+  assertEquals(fake.calls.at(-1), [
+    "pcAttachTrack",
+    pc,
+    3,
+    '{"id":"t2","label":""}',
+    '["s2"]',
+  ]);
+  ops.op_webrtc_sender_set_track_codec(pc, 3, null);
+  assertEquals(fake.calls.at(-1), ["senderSetTrackCodec", pc, 3, "null"]);
+  ops.op_webrtc_pc_set_negotiation_options(pc, "require", true);
+  assertEquals(fake.calls.at(-1), [
+    "pcSetNegotiationOptions",
+    pc,
+    "require",
+    true,
+  ]);
+  // Booleans come back as 1 / 0; bytes go as a Uint8Array.
+  fake.results.senderWriteRtp = 1;
+  const packet = new Uint16Array([0x8000, 1, 2, 3, 4, 5]);
+  assertEquals(ops.op_webrtc_sender_write_rtp(pc, 3, packet), true);
+  const sent = fake.calls.at(-1)![3] as Uint8Array;
+  assertInstanceOf(sent, Uint8Array);
+  assertEquals(sent.byteLength, 12);
+  fake.results.senderWriteFrame = 0;
+  assertEquals(
+    ops.op_webrtc_sender_write_frame(pc, 3, new Uint8Array(4), 20),
+    false,
   );
-  assertEquals(ops.op_webrtc_pc_transceivers(1), []);
+  // write_frame_at's RTP timestamp as an unsigned 32-bit number.
+  fake.results.senderWriteFrameAt = 1;
+  ops.op_webrtc_sender_write_frame_at(pc, 3, new Uint8Array(1), 20, -1);
+  assertEquals(fake.calls.at(-1)![5], 0xffffffff);
+  // An error code throws its class.
+  fake.results.senderWriteFake = () => fake.fail(-9, "Bad resource ID");
+  assertThrows(() => ops.op_webrtc_sender_write_fake(pc, 3, false), TypeError);
+  t.dispose();
+});
+
+Deno.test("transport: a fake frame's JSON gets its bytes as data", () => {
+  const { fake, t, ops } = setup();
+  const pc = ops.op_webrtc_pc_create({});
+  const json = new TextEncoder().encode(
+    '{"data":null,"durationMs":20,"keyFrame":true,"info":{"rtpTimestamp":960}}',
+  );
+  const bytes = new Uint8Array(4 + json.byteLength + 3);
+  new DataView(bytes.buffer).setUint32(0, json.byteLength, true);
+  bytes.set(json, 4);
+  bytes.set([7, 8, 9], 4 + json.byteLength);
+  fake.results.senderFakeFrame = bytes;
+  const frame = ops.op_webrtc_sender_fake_frame(pc, 3, false);
+  assertEquals(frame.durationMs, 20);
+  assertEquals(frame.info.rtpTimestamp, 960);
+  assertEquals(Array.from(frame.data), [7, 8, 9]);
+  // No frame yet: null.
+  const none = new Uint8Array(8);
+  new DataView(none.buffer).setUint32(0, 4, true);
+  none.set(new TextEncoder().encode("null"), 4);
+  fake.results.senderFakeFrame = none;
+  assertEquals(ops.op_webrtc_sender_fake_frame(pc, 3, false), null);
+  // An error: null from the engine, the last error thrown.
+  fake.results.senderFakeFrame = () => {
+    fake.fail(-4, "closed");
+    return null;
+  };
+  const e = assertThrows(() => ops.op_webrtc_sender_fake_frame(pc, 3, false));
+  assertEquals((e as DOMException).name, "InvalidStateError");
+  assertThrows(() => decodeJsonAndBytes(new Uint8Array([9, 0, 0, 0, 1])));
   t.dispose();
 });
 

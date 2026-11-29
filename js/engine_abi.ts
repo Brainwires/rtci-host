@@ -120,6 +120,90 @@ export interface RawEngine {
   pcSetLocalDescription(pc: number, kind: string, sdp: string): number;
   pcSetRemoteDescription(pc: number, kind: string, sdp: string): number;
   setLogLevel(level: string): number;
+  // Media (B3).
+  pcAddTransceiver(pc: number, arg: string): number;
+  pcAttachTrack(
+    pc: number,
+    key: number,
+    track: string,
+    streams: string,
+  ): number;
+  pcTransceivers(pc: number, out: Uint8Array<ArrayBuffer>, cap: number): number;
+  pcSetNegotiationOptions(
+    pc: number,
+    rtpHeaderEncryptionPolicy: string,
+    alwaysNegotiateDataChannels: boolean,
+  ): number;
+  transceiverSetDirection(pc: number, key: number, direction: string): number;
+  transceiverStop(pc: number, key: number): number;
+  transceiverSetCodecPreferences(
+    pc: number,
+    key: number,
+    codecs: string,
+  ): number;
+  transceiverSetHeaderExtensions(pc: number, key: number, uris: string): number;
+  senderSetTrackCodec(pc: number, key: number, codec: string): number;
+  senderSetPaused(pc: number, key: number, paused: boolean): number;
+  senderSetStreams(pc: number, key: number, streams: string): number;
+  senderParameters(
+    pc: number,
+    key: number,
+    out: Uint8Array<ArrayBuffer>,
+    cap: number,
+  ): number;
+  receiverParameters(
+    pc: number,
+    key: number,
+    out: Uint8Array<ArrayBuffer>,
+    cap: number,
+  ): number;
+  receiverSources(
+    pc: number,
+    key: number,
+    contributing: boolean,
+    out: Uint8Array<ArrayBuffer>,
+    cap: number,
+  ): number;
+  senderWriteRtp(
+    pc: number,
+    key: number,
+    data: Uint8Array<ArrayBuffer>,
+    len: number,
+  ): number;
+  senderWriteFrame(
+    pc: number,
+    key: number,
+    data: Uint8Array<ArrayBuffer>,
+    len: number,
+    durationMs: number,
+  ): number;
+  senderWriteFrameAt(
+    pc: number,
+    key: number,
+    data: Uint8Array<ArrayBuffer>,
+    len: number,
+    durationMs: number,
+    rtpTimestamp: number,
+  ): number;
+  senderWriteFake(pc: number, key: number, stereo: boolean): number;
+  senderFakeFrame(
+    pc: number,
+    key: number,
+    stereo: boolean,
+    out: Uint8Array<ArrayBuffer>,
+    cap: number,
+  ): number;
+  receiverTransform(pc: number, key: number, on: boolean): number;
+  receiverReadRtp(pc: number, key: number, on: boolean): number;
+  receiverReadFrames(pc: number, key: number, on: boolean): number;
+  receiverMuted(pc: number, key: number, generation: number): number;
+  senderSendDtmf(
+    pc: number,
+    key: number,
+    event: number,
+    durationMs: number,
+  ): number;
+  receiverRequestKeyFrame(pc: number, key: number): number;
   [Symbol.dispose](): void;
 }
 
@@ -226,6 +310,11 @@ export function adaptEngine(raw: RawEngine): EngineLike {
     const r = results.text(call);
     return typeof r === "number" ? "" : r;
   };
+  /** A result's bytes, copied out of the shared buffer; `null` on error. */
+  const copy = (call: ResultCall): Uint8Array<ArrayBuffer> | null => {
+    const r = results.bytes(call);
+    return typeof r === "number" ? null : r.slice();
+  };
   return {
     id: () => raw.id(),
     isPoisoned: () => raw.isPoisoned(),
@@ -284,6 +373,54 @@ export function adaptEngine(raw: RawEngine): EngineLike {
     pcSetRemoteDescription: (pc, kind, sdp) =>
       raw.pcSetRemoteDescription(pc, kind, sdp),
     setLogLevel: (level) => raw.setLogLevel(level),
+    pcAddTransceiver: (pc, arg) => raw.pcAddTransceiver(pc, arg),
+    pcAttachTrack: (pc, key, track, streams) =>
+      raw.pcAttachTrack(pc, key, track, streams),
+    pcTransceivers: (pc) => text((o, c) => raw.pcTransceivers(pc, o, c)),
+    pcSetNegotiationOptions: (pc, policy, always) =>
+      raw.pcSetNegotiationOptions(pc, policy, always),
+    transceiverSetDirection: (pc, key, direction) =>
+      raw.transceiverSetDirection(pc, key, direction),
+    transceiverStop: (pc, key) => raw.transceiverStop(pc, key),
+    transceiverSetCodecPreferences: (pc, key, codecs) =>
+      raw.transceiverSetCodecPreferences(pc, key, codecs),
+    transceiverSetHeaderExtensions: (pc, key, uris) =>
+      raw.transceiverSetHeaderExtensions(pc, key, uris),
+    senderSetTrackCodec: (pc, key, codec) =>
+      raw.senderSetTrackCodec(pc, key, codec),
+    senderSetPaused: (pc, key, paused) => raw.senderSetPaused(pc, key, paused),
+    senderSetStreams: (pc, key, streams) =>
+      raw.senderSetStreams(pc, key, streams),
+    senderParameters: (pc, key) =>
+      text((o, c) => raw.senderParameters(pc, key, o, c)),
+    receiverParameters: (pc, key) =>
+      text((o, c) => raw.receiverParameters(pc, key, o, c)),
+    receiverSources: (pc, key, contributing) =>
+      text((o, c) => raw.receiverSources(pc, key, contributing, o, c)),
+    senderWriteRtp: (pc, key, data) =>
+      raw.senderWriteRtp(pc, key, data, data.byteLength),
+    senderWriteFrame: (pc, key, data, durationMs) =>
+      raw.senderWriteFrame(pc, key, data, data.byteLength, durationMs),
+    senderWriteFrameAt: (pc, key, data, durationMs, rtpTimestamp) =>
+      raw.senderWriteFrameAt(
+        pc,
+        key,
+        data,
+        data.byteLength,
+        durationMs,
+        rtpTimestamp,
+      ),
+    senderWriteFake: (pc, key, stereo) => raw.senderWriteFake(pc, key, stereo),
+    senderFakeFrame: (pc, key, stereo) =>
+      copy((o, c) => raw.senderFakeFrame(pc, key, stereo, o, c)),
+    receiverTransform: (pc, key, on) => raw.receiverTransform(pc, key, on),
+    receiverReadRtp: (pc, key, on) => raw.receiverReadRtp(pc, key, on),
+    receiverReadFrames: (pc, key, on) => raw.receiverReadFrames(pc, key, on),
+    receiverMuted: (pc, key, generation) =>
+      raw.receiverMuted(pc, key, generation),
+    senderSendDtmf: (pc, key, event, durationMs) =>
+      raw.senderSendDtmf(pc, key, event, durationMs),
+    receiverRequestKeyFrame: (pc, key) => raw.receiverRequestKeyFrame(pc, key),
     [Symbol.dispose]: () => raw[Symbol.dispose](),
   };
 }

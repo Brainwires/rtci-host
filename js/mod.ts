@@ -65,12 +65,15 @@ export interface InstallOptions extends LoadOptions {
   replace?: boolean;
 }
 
-/** The globals `install()` defines: the W3C classes front end A puts on
- * every global object, and `RTCIdentityAssertion` (window only there). The
- * encoded-transform and SFrame classes come with B4, `navigator.mediaDevices`
- * with B3. */
+/** The globals `install()` defines, as front end A does: the W3C classes on
+ * every global object, `RTCIdentityAssertion` and the media-device classes
+ * (and `navigator.mediaDevices`) on the window's only. */
 export const GLOBAL_NAMES = Object.freeze(
   [
+    "InputDeviceInfo",
+    "MediaDeviceInfo",
+    "MediaDevices",
+    "OverconstrainedError",
     "MediaStream",
     "MediaStreamTrack",
     "MediaStreamTrackEvent",
@@ -99,12 +102,35 @@ export const GLOBAL_NAMES = Object.freeze(
   ] as const,
 );
 
+type GlobalName = (typeof GLOBAL_NAMES)[number];
+
+/** Where a global comes from (default: the "webrtc" factory) and which
+ * global objects get it (default: every one). */
+const GLOBAL_SOURCES: Readonly<
+  Partial<Record<GlobalName, { module?: string; scope?: "window" | "worker" }>>
+> = {
+  InputDeviceInfo: { module: "mediaDevices", scope: "window" },
+  MediaDeviceInfo: { module: "mediaDevices", scope: "window" },
+  MediaDevices: { module: "mediaDevices", scope: "window" },
+  OverconstrainedError: { module: "mediaDevices", scope: "window" },
+  RTCIdentityAssertion: { scope: "window" },
+};
+
+/** Whether this global object is a worker's. */
+export function isWorkerScope(g: object = globalThis): boolean {
+  const scope = (g as { WorkerGlobalScope?: unknown }).WorkerGlobalScope;
+  return typeof scope === "function" && g instanceof scope;
+}
+
 // deno-lint-ignore no-explicit-any
 type Any = any;
 
 export interface RtciWebRtc {
   /** The W3C classes by name (`RTCPeerConnection`, ...). */
-  classes: Readonly<Record<(typeof GLOBAL_NAMES)[number], Any>>;
+  classes: Readonly<Record<GlobalName, Any>>;
+  /** `navigator.mediaDevices` (the fake devices with
+   * `DENO_FAKE_MEDIA_DEVICES=1`; none otherwise). */
+  mediaDevices(): Any;
   /** `Deno.webrtc` (`createNetwork`, `setLogLevel`, certificates, ...). */
   webrtc: Any;
   /** The globals `install()` defined (empty for `load()`). */
@@ -186,11 +212,15 @@ export function build(
   const env = createEnv({ hooks: transport, module });
   const webrtc = module("webrtc") as Any;
   const named: Record<string, Any> = {};
-  for (const name of GLOBAL_NAMES) named[name] = webrtc[name];
+  for (const name of GLOBAL_NAMES) {
+    const source = GLOBAL_SOURCES[name]?.module ?? "webrtc";
+    named[name] = (module(source) as Any)[name];
+  }
   const unload = () => transport.dispose();
   globalThis.addEventListener("unload", unload);
   return {
     classes: Object.freeze(named) as RtciWebRtc["classes"],
+    mediaDevices: () => (module("mediaDevices") as Any).getMediaDevices(),
     webrtc: webrtc.webrtcNs,
     installed,
     deltas: DELTAS,
@@ -226,11 +256,36 @@ export async function install(
     }
     return { before };
   };
+  const worker = isWorkerScope();
   for (const name of GLOBAL_NAMES) {
+    const scope = GLOBAL_SOURCES[name]?.scope;
+    if (scope === "window" && worker) continue;
+    if (scope === "worker" && !worker) continue;
     const done = define(globalThis, name, api.classes[name]);
     if (done) {
       previous.set(name, done.before);
       installed.push(name);
+    }
+  }
+  // navigator.mediaDevices, on the window's navigator (front end A defines
+  // it on Navigator.prototype; an own accessor here, removed by dispose).
+  const navigator = (globalThis as Any).navigator;
+  let mediaDevicesDone: false | { before?: PropertyDescriptor } = false;
+  if (!worker && navigator !== undefined && navigator !== null) {
+    const before = Object.getOwnPropertyDescriptor(navigator, "mediaDevices");
+    const inherited = before === undefined && "mediaDevices" in navigator;
+    if ((before === undefined && !inherited) || options.replace) {
+      try {
+        Object.defineProperty(navigator, "mediaDevices", {
+          get: () => api.mediaDevices(),
+          enumerable: true,
+          configurable: true,
+        });
+        mediaDevicesDone = { before };
+        installed.push("navigator.mediaDevices");
+      } catch {
+        // A frozen navigator.
+      }
     }
   }
   const deno = (globalThis as Any).Deno;
@@ -248,6 +303,17 @@ export async function install(
       if (denoDone) {
         if (denoDone.before === undefined) delete deno.webrtc;
         else Object.defineProperty(deno, "webrtc", denoDone.before);
+      }
+      if (mediaDevicesDone) {
+        if (mediaDevicesDone.before === undefined) {
+          delete navigator.mediaDevices;
+        } else {
+          Object.defineProperty(
+            navigator,
+            "mediaDevices",
+            mediaDevicesDone.before,
+          );
+        }
       }
     },
   };

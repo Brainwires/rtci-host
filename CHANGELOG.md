@@ -20,6 +20,12 @@ may break).
   length of the JSON they wrote. No call returns a `JsString` / `JsVec` or
   takes a `JsSlice` (dodo-bindgen reads those through `Deno.UnsafePointer*`,
   which only a bare `--allow-ffi` permits).
+- Media (B3): transceivers, senders, receivers, encoded frames and RTP,
+  fake capture frames, DTMF, key-frame requests and the encoded-transform
+  switches, as `Engine` calls over rtci-host's `Peer` media methods
+  (`pcAddTransceiver` ... `receiverTransform`); the shim implements every
+  media op over them and installs `navigator.mediaDevices` and the
+  media-device classes on the window's global.
 - The shim (`js/`) reads results through `engine_abi.ts` and picks how the
   engine wakes it (`wake: "auto"`, the default): the thread-safe callback
   under a bare `--allow-ffi`, polling under a scoped one (a

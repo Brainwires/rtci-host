@@ -51,7 +51,8 @@ webrtc.dispose(); // closes every connection, removes the globals
 
 ## What works
 
-Data channels: every op of `rtci-ffi` B1.
+Data channels (B1/B2) and media (B3): every op but a standalone
+`RTCIceTransport`'s.
 
 | Op (`op_webrtc_*`)                                                                                                                                                                                                                          | Over                                                                                                                                                                                                                     |
 | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -62,22 +63,26 @@ Data channels: every op of `rtci-ffi` B1.
 | `capabilities`, `fake_media_devices`, `set_log_level`                                                                                                                                                                                       | `Engine.*`                                                                                                                                                                                                               |
 | `network_addresses`, `network_tcp_addresses`, `network_close`                                                                                                                                                                               | `Engine.network*`                                                                                                                                                                                                        |
 | `network_create`                                                                                                                                                                                                                            | NotSupportedError for now: `Engine.networkCreate` is asynchronous and the factory's `createNetwork` synchronous; the transport's `createNetwork()` is ready for a factory that awaits it                                 |
-| `pc_set_negotiation_options`                                                                                                                                                                                                                | the defaults only (`negotiate`, `false`)                                                                                                                                                                                 |
-| `pc_transceivers`                                                                                                                                                                                                                           | `[]` (no media yet)                                                                                                                                                                                                      |
+| `pc_set_negotiation_options`                                                                                                                                                                                                                | `Engine.pcSetNegotiationOptions`                                                                                                                                                                                         |
+| `pc_transceivers`, `pc_add_transceiver`, `pc_attach_track`, `transceiver_set_direction`, `transceiver_stop`, `transceiver_set_codec_preferences`, `transceiver_set_header_extensions`                                                       | `Engine.pcTransceivers` / `pcAddTransceiver` / `pcAttachTrack` / `transceiver*` (arguments as JSON)                                                                                                                      |
+| `sender_parameters`, `sender_set_paused`, `sender_set_streams`, `sender_set_track_codec`, `sender_send_dtmf`, `receiver_parameters`, `receiver_sources`, `receiver_muted`, `receiver_request_key_frame`                                     | `Engine.sender*` / `receiver*`; booleans come back as 1 / 0                                                                                                                                                              |
+| `sender_write_rtp`, `sender_write_frame`, `sender_write_frame_at`, `sender_write_fake`                                                                                                                                                      | `Engine.senderWrite*`: the bytes and their length, no copy in JavaScript                                                                                                                                                 |
+| `sender_fake_frame`                                                                                                                                                                                                                         | `Engine.senderFakeFrame` into the result buffer: `u32 jsonLen`, the `FakeFrame` JSON, its bytes (copied out as `data`)                                                                                                   |
+| `receiver_read_rtp`, `receiver_read_frames`, `receiver_transform`                                                                                                                                                                           | `Engine.receiver*`; the packets and frames arrive as `rtp` / `mediaframe` / `encodedframe` events with their bytes                                                                                                       |
+| `fake_media_devices` + `navigator.mediaDevices`                                                                                                                                                                                             | the fake capture devices (`DENO_FAKE_MEDIA_DEVICES=1`, read by the library); `MediaDevices`, `MediaDeviceInfo`, `InputDeviceInfo`, `OverconstrainedError` on the window's global                                         |
 
 ## What doesn't yet (NotSupportedError)
 
 Each throws a `DOMException` `NotSupportedError` naming its step:
 
-- **B3, media:** `ice_*` (a standalone `RTCIceTransport`), `pc_add_transceiver`,
-  `pc_attach_track`, `receiver_*` (but `receiver_transform`), `sender_*` (but
-  `sender_write_frame_at`), `transceiver_*`; `navigator.mediaDevices` is not
-  installed. A remote offer with media sections gets no transceivers.
-- **B4, workers and transforms:** `receiver_transform`, `sender_write_frame_at`
-  (WebRTC Encoded Transform, and SFrame over it; their globals are not
-  installed), transferring an `RTCDataChannel` (`05_transfer.js`), one engine
-  shared by workers (today each worker that installs the shim gets its own
-  engine).
+- **A standalone `RTCIceTransport`:** `ice_add_remote_candidate`, `ice_create`,
+  `ice_gather`, `ice_local_parameters`, `ice_next_events`, `ice_selected_pair`,
+  `ice_start`, `ice_stop` (rtci-host's `IceTransport` has no rtci-ffi calls
+  yet). A connection's own ICE transport works.
+- **B4, workers and transforms:** WebRTC Encoded Transform and SFrame (the
+  engine calls exist; their globals are not installed), transferring an
+  `RTCDataChannel` (`05_transfer.js`), one engine shared by workers (today each
+  worker that installs the shim gets its own engine).
 
 ## Known differences from the built-in front end
 
@@ -196,6 +201,11 @@ deno test --unstable-ffi --allow-ffi \
   --allow-read=$PWD/../crates/rtci-ffi/bindings/,$PWD/../crates/rtci-ffi/Cargo.toml \
   --allow-net=127.0.0.1 --allow-sys=networkInterfaces --no-prompt \
   tests/loopback_test.ts
+# media over the fake capture devices (the library reads the variable):
+DENO_FAKE_MEDIA_DEVICES=1 deno test --unstable-ffi --allow-ffi=$LIB \
+  --allow-read=$PWD/../crates/rtci-ffi/bindings/,$PWD/../crates/rtci-ffi/Cargo.toml \
+  --allow-net=127.0.0.1 --allow-sys=networkInterfaces --no-prompt \
+  tests/media_loopback_test.ts
 # and with no net permission (the "nothing connects" case):
 deno test --unstable-ffi --allow-ffi=$LIB \
   --allow-read=$PWD/../crates/rtci-ffi/bindings/ --no-prompt tests/loopback_test.ts

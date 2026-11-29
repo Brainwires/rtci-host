@@ -45,6 +45,36 @@ pool, a Promise). Disposing waits for those to settle.
   poll with `wait(timeoutMs)` (resolves to how many events are queued, as
   soon as one is) and `pending()`.
 
+## Media
+
+Transceivers are named by the key `pcAddTransceiver(pc, argJson)` returns
+(`argJson`: the built-in op's `TransceiverArg`). Each call takes the
+connection and the key; structured arguments are JSON; a call that answers a
+boolean returns 1 or 0; results go to `(out, cap)`:
+
+- `pcTransceivers(pc, out, cap)`, `pcAttachTrack(pc, key, trackJson,
+  streamsJson)`, `pcSetNegotiationOptions(pc, policy, alwaysNegotiate)`;
+- `transceiverSetDirection(pc, key, direction)`, `transceiverStop`,
+  `transceiverSetCodecPreferences(pc, key, codecsJson)`,
+  `transceiverSetHeaderExtensions(pc, key, urisJson)`;
+- `senderSetTrackCodec(pc, key, codecJsonOrNull)`, `senderSetPaused`,
+  `senderSetStreams(pc, key, streamsJson)`, `senderParameters(pc, key, out,
+  cap)`, `senderSendDtmf(pc, key, event, durationMs)`;
+- `senderWriteRtp(pc, key, data, len)`, `senderWriteFrame(pc, key, data, len,
+  durationMs)`, `senderWriteFrameAt(pc, key, data, len, durationMs,
+  rtpTimestamp)` (an encoded transform's frame), `senderWriteFake(pc, key,
+  stereo)`;
+- `senderFakeFrame(pc, key, stereo, out, cap)`: `u32 jsonLen`, the
+  `FakeFrame` JSON with `"data": null` (or `null`: no frame yet), then the
+  frame's bytes;
+- `receiverParameters(pc, key, out, cap)`, `receiverSources(pc, key,
+  contributing, out, cap)`, `receiverMuted(pc, key, generation)`,
+  `receiverRequestKeyFrame`, and the switches `receiverReadRtp`,
+  `receiverReadFrames`, `receiverTransform(pc, key, on)` (`rtp`,
+  `mediaframe`, `encodedframe` events, each with its bytes);
+- `pcGetStats(pc, key, selected, sender, out, cap)` covers the media stats
+  (a sender or receiver as the selector).
+
 ## The permission gate
 
 1. `gateAttach()` (0, or an error code) once the shim can answer. Until then

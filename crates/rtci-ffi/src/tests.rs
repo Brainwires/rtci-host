@@ -118,6 +118,18 @@ trait JsApi {
   fn js_network_addresses(&self, network: u32) -> JsString {
     text(|o, c| self.engine().network_addresses(network, o, c))
   }
+  fn js_pc_transceivers(&self, pc: u32) -> JsString {
+    text(|o, c| self.engine().pc_transceivers(pc, o, c))
+  }
+  fn js_sender_parameters(&self, pc: u32, key: u32) -> JsString {
+    text(|o, c| self.engine().sender_parameters(pc, key, o, c))
+  }
+  fn js_receiver_parameters(&self, pc: u32, key: u32) -> JsString {
+    text(|o, c| self.engine().receiver_parameters(pc, key, o, c))
+  }
+  fn js_receiver_sources(&self, pc: u32, key: u32) -> JsString {
+    text(|o, c| self.engine().receiver_sources(pc, key, false, o, c))
+  }
   fn js_dc_send(&self, pc: u32, ch: u32, text: bool, data: &[u8]) -> f64 {
     self
       .engine()
@@ -829,6 +841,189 @@ fn connection_offer_channel_and_close() {
   }));
   assert_eq!(engine.js_pc_create_offer(pc, false).0, "");
   assert_eq!(engine.last_error_code(), error::BAD_RESOURCE);
+}
+
+// --- Media (no network: nothing is negotiated) ------------------------------
+
+const AUDIO: &str = r#"{"kind":"audio","track":{"id":"t1","label":"mic"},"direction":"sendrecv","streams":["s1"],"sendEncodings":[],"codec":null}"#;
+
+fn media_peer(engine: &Engine) -> u32 {
+  assert_eq!(engine.gate_attach(), 0);
+  let pc = engine.pc_create(JsStr(NO_SERVERS));
+  assert!(pc > 0, "{}", engine.js_last_error().0);
+  pc as u32
+}
+
+#[test]
+fn transceivers_are_added_listed_and_offered() {
+  let engine = engine();
+  let pc = media_peer(&engine);
+  let key = engine.pc_add_transceiver(pc, JsStr(AUDIO));
+  assert!(key > 0, "{}", engine.js_last_error().0);
+  let video = engine.pc_add_transceiver(
+    pc,
+    JsStr(
+      r#"{"kind":"video","track":null,"direction":"recvonly","streams":[],"sendEncodings":[],"codec":null}"#,
+    ),
+  );
+  assert!(video > key);
+  let list = json(&engine.js_pc_transceivers(pc));
+  let list = list.as_array().unwrap();
+  assert_eq!(list.len(), 2);
+  assert_eq!(list[0]["key"], key);
+  assert_eq!(list[0]["kind"], "audio");
+  assert_eq!(list[1]["kind"], "video");
+  let offer = engine.js_pc_create_offer(pc, false).0;
+  assert!(offer.contains("m=audio"), "{offer}");
+  assert!(offer.contains("m=video"), "{offer}");
+  assert!(offer.contains("a=msid:s1"), "{offer}");
+}
+
+#[test]
+fn transceiver_calls_check_their_arguments() {
+  let engine = engine();
+  let pc = media_peer(&engine);
+  let key = engine.pc_add_transceiver(pc, JsStr(AUDIO)) as u32;
+  assert_eq!(engine.pc_add_transceiver(pc, JsStr("{")), error::TYPE_ERROR);
+  assert_eq!(
+    engine.pc_add_transceiver(
+      pc,
+      JsStr(
+        r#"{"kind":"text","track":null,"direction":"sendrecv","streams":[],"sendEncodings":[],"codec":null}"#,
+      ),
+    ),
+    error::TYPE_ERROR
+  );
+  assert_eq!(
+    engine.transceiver_set_direction(pc, key, JsStr("recvonly")),
+    0
+  );
+  let list = json(&engine.js_pc_transceivers(pc));
+  assert_eq!(list[0]["direction"], "recvonly");
+  assert!(engine.transceiver_set_direction(pc, key, JsStr("sideways")) < 0);
+  // An unknown key or connection.
+  assert!(engine.transceiver_stop(pc, 99) < 0);
+  assert_eq!(engine.transceiver_stop(42, key), error::BAD_RESOURCE);
+  assert_eq!(
+    engine.pc_attach_track(pc, key, JsStr("{}"), JsStr("[]")),
+    error::TYPE_ERROR
+  );
+  assert_eq!(
+    engine.pc_attach_track(
+      pc,
+      key,
+      JsStr(r#"{"id":"t2","label":"x"}"#),
+      JsStr(r#"["s2"]"#)
+    ),
+    0
+  );
+  assert_eq!(engine.sender_set_streams(pc, key, JsStr(r#"["s3"]"#)), 0);
+  assert_eq!(engine.sender_set_paused(pc, key, true), 0);
+  assert_eq!(engine.sender_set_track_codec(pc, key, JsStr("null")), 0);
+  assert_eq!(
+    engine.transceiver_set_header_extensions(pc, key, JsStr("[]")),
+    0
+  );
+  assert_eq!(engine.receiver_read_rtp(pc, key, true), 0);
+  assert_eq!(engine.receiver_read_frames(pc, key, true), 0);
+  assert_eq!(engine.receiver_transform(pc, key, true), 0);
+  assert_eq!(engine.receiver_muted(pc, key, 1), 0);
+  assert_eq!(
+    engine.pc_set_negotiation_options(pc, JsStr("negotiate"), false),
+    0
+  );
+  assert_eq!(engine.transceiver_stop(pc, key), 0);
+}
+
+#[test]
+fn codec_preferences_take_the_capabilities() {
+  let engine = engine();
+  let pc = media_peer(&engine);
+  let key = engine.pc_add_transceiver(pc, JsStr(AUDIO)) as u32;
+  let caps = json(&engine.js_capabilities(JsStr("audio"), false));
+  let opus: Vec<Value> = caps["codecs"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .filter(|c| c["mimeType"] == "audio/opus")
+    .cloned()
+    .collect();
+  assert!(!opus.is_empty(), "{caps}");
+  let prefs = serde_json::to_string(&opus).unwrap();
+  assert_eq!(
+    engine.transceiver_set_codec_preferences(pc, key, JsStr(&prefs)),
+    0,
+    "{}",
+    engine.js_last_error().0
+  );
+  let offer = engine.js_pc_create_offer(pc, false).0;
+  assert!(offer.to_ascii_lowercase().contains("opus/48000"), "{offer}");
+  assert_eq!(
+    engine.transceiver_set_codec_preferences(pc, key, JsStr("[{}]")),
+    error::TYPE_ERROR
+  );
+}
+
+#[test]
+fn senders_before_negotiation_send_nothing() {
+  let engine = engine();
+  let pc = media_peer(&engine);
+  let key = engine.pc_add_transceiver(pc, JsStr(AUDIO)) as u32;
+  // Parameters before negotiation: an object, or null with no receiver
+  // yet; never an error.
+  let sender = json(&engine.js_sender_parameters(pc, key));
+  assert!(sender.is_object() || sender.is_null(), "{sender}");
+  let receiver = json(&engine.js_receiver_parameters(pc, key));
+  assert!(receiver.is_object() || receiver.is_null(), "{receiver}");
+  assert_eq!(
+    json(&engine.js_receiver_sources(pc, key)),
+    Value::Array(vec![])
+  );
+  // Writes before negotiation: 0 (dropped) or 1 (queued), never an error.
+  let rtp = [0x80u8, 111, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0xfc];
+  let frame = [0xfcu8, 0xff, 0xfe];
+  for sent in [
+    engine.sender_write_rtp(pc, key, InBuf::of(&rtp), rtp.len() as u32),
+    engine.sender_write_frame(pc, key, InBuf::of(&frame), 3, 20.0),
+    engine.sender_write_frame_at(pc, key, InBuf::of(&frame), 3, 20.0, 960),
+    engine.sender_write_fake(pc, key, false),
+    engine.sender_send_dtmf(pc, key, 1, 100),
+    engine.receiver_request_key_frame(pc, key),
+  ] {
+    assert!(
+      matches!(sent, 0 | 1),
+      "{sent}: {}",
+      engine.js_last_error().0
+    );
+  }
+  // Not an RTP packet: a TypeError.
+  assert_eq!(
+    engine.sender_write_rtp(pc, key, InBuf::of(b"x"), 1),
+    error::TYPE_ERROR
+  );
+  // No fake frame before negotiation: the JSON is `null`, no payload.
+  let fake =
+    buf::call_bytes(4, |o, c| engine.sender_fake_frame(pc, key, false, o, c))
+      .unwrap();
+  assert_eq!(&fake[..4], &4u32.to_le_bytes());
+  assert_eq!(&fake[4..], b"null");
+  // Media calls on an unknown connection.
+  assert_eq!(
+    engine.sender_write_fake(42, key, false),
+    error::BAD_RESOURCE
+  );
+  assert_eq!(
+    buf::call_bytes(4, |o, c| engine.pc_transceivers(42, o, c)),
+    Err(error::BAD_RESOURCE)
+  );
+}
+
+#[test]
+fn json_and_bytes_frames_a_payload() {
+  let out = crate::json_and_bytes(r#"{"data":null}"#, b"\x01\x02");
+  assert_eq!(&out[..4], &13u32.to_le_bytes());
+  assert_eq!(&out[4..17], br#"{"data":null}"#);
+  assert_eq!(&out[17..], b"\x01\x02");
 }
 
 #[test]

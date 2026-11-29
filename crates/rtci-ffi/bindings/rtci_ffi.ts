@@ -115,6 +115,14 @@ export const { symbols } = Deno.dlopen(__dodo_lib, {
     parameters: ["pointer", "u32", "buffer"],
     result: "i32",
   },
+  __dodo_rtci_ffi_Engine_pc_add_transceiver: {
+    parameters: ["pointer", "u32", "buffer"],
+    result: "i32",
+  },
+  __dodo_rtci_ffi_Engine_pc_attach_track: {
+    parameters: ["pointer", "u32", "u32", "buffer", "buffer"],
+    result: "i32",
+  },
   __dodo_rtci_ffi_Engine_pc_close: {
     parameters: ["pointer", "u32"],
     result: "i32",
@@ -159,11 +167,87 @@ export const { symbols } = Deno.dlopen(__dodo_lib, {
     parameters: ["pointer", "u32", "buffer", "buffer"],
     result: "i32",
   },
+  __dodo_rtci_ffi_Engine_pc_set_negotiation_options: {
+    parameters: ["pointer", "u32", "buffer", "bool"],
+    result: "i32",
+  },
   __dodo_rtci_ffi_Engine_pc_set_remote_description: {
     parameters: ["pointer", "u32", "buffer", "buffer"],
     result: "i32",
   },
+  __dodo_rtci_ffi_Engine_pc_transceivers: {
+    parameters: ["pointer", "u32", "buffer", "u32"],
+    result: "i32",
+  },
   __dodo_rtci_ffi_Engine_pending: { parameters: ["pointer"], result: "u32" },
+  __dodo_rtci_ffi_Engine_receiver_muted: {
+    parameters: ["pointer", "u32", "u32", "u32"],
+    result: "i32",
+  },
+  __dodo_rtci_ffi_Engine_receiver_parameters: {
+    parameters: ["pointer", "u32", "u32", "buffer", "u32"],
+    result: "i32",
+  },
+  __dodo_rtci_ffi_Engine_receiver_read_frames: {
+    parameters: ["pointer", "u32", "u32", "bool"],
+    result: "i32",
+  },
+  __dodo_rtci_ffi_Engine_receiver_read_rtp: {
+    parameters: ["pointer", "u32", "u32", "bool"],
+    result: "i32",
+  },
+  __dodo_rtci_ffi_Engine_receiver_request_key_frame: {
+    parameters: ["pointer", "u32", "u32"],
+    result: "i32",
+  },
+  __dodo_rtci_ffi_Engine_receiver_sources: {
+    parameters: ["pointer", "u32", "u32", "bool", "buffer", "u32"],
+    result: "i32",
+  },
+  __dodo_rtci_ffi_Engine_receiver_transform: {
+    parameters: ["pointer", "u32", "u32", "bool"],
+    result: "i32",
+  },
+  __dodo_rtci_ffi_Engine_sender_fake_frame: {
+    parameters: ["pointer", "u32", "u32", "bool", "buffer", "u32"],
+    result: "i32",
+  },
+  __dodo_rtci_ffi_Engine_sender_parameters: {
+    parameters: ["pointer", "u32", "u32", "buffer", "u32"],
+    result: "i32",
+  },
+  __dodo_rtci_ffi_Engine_sender_send_dtmf: {
+    parameters: ["pointer", "u32", "u32", "u32", "u32"],
+    result: "i32",
+  },
+  __dodo_rtci_ffi_Engine_sender_set_paused: {
+    parameters: ["pointer", "u32", "u32", "bool"],
+    result: "i32",
+  },
+  __dodo_rtci_ffi_Engine_sender_set_streams: {
+    parameters: ["pointer", "u32", "u32", "buffer"],
+    result: "i32",
+  },
+  __dodo_rtci_ffi_Engine_sender_set_track_codec: {
+    parameters: ["pointer", "u32", "u32", "buffer"],
+    result: "i32",
+  },
+  __dodo_rtci_ffi_Engine_sender_write_fake: {
+    parameters: ["pointer", "u32", "u32", "bool"],
+    result: "i32",
+  },
+  __dodo_rtci_ffi_Engine_sender_write_frame: {
+    parameters: ["pointer", "u32", "u32", "buffer", "u32", "f64"],
+    result: "i32",
+  },
+  __dodo_rtci_ffi_Engine_sender_write_frame_at: {
+    parameters: ["pointer", "u32", "u32", "buffer", "u32", "f64", "u32"],
+    result: "i32",
+  },
+  __dodo_rtci_ffi_Engine_sender_write_rtp: {
+    parameters: ["pointer", "u32", "u32", "buffer", "u32"],
+    result: "i32",
+  },
   __dodo_rtci_ffi_Engine_set_log_level: {
     parameters: ["pointer", "buffer"],
     result: "i32",
@@ -174,6 +258,22 @@ export const { symbols } = Deno.dlopen(__dodo_lib, {
   },
   __dodo_rtci_ffi_Engine_take_result: {
     parameters: ["pointer", "buffer", "u32"],
+    result: "i32",
+  },
+  __dodo_rtci_ffi_Engine_transceiver_set_codec_preferences: {
+    parameters: ["pointer", "u32", "u32", "buffer"],
+    result: "i32",
+  },
+  __dodo_rtci_ffi_Engine_transceiver_set_direction: {
+    parameters: ["pointer", "u32", "u32", "buffer"],
+    result: "i32",
+  },
+  __dodo_rtci_ffi_Engine_transceiver_set_header_extensions: {
+    parameters: ["pointer", "u32", "u32", "buffer"],
+    result: "i32",
+  },
+  __dodo_rtci_ffi_Engine_transceiver_stop: {
+    parameters: ["pointer", "u32", "u32"],
     result: "i32",
   },
   __dodo_rtci_ffi_Engine_wait: {
@@ -449,6 +549,31 @@ export class Engine extends RustPrototype<Engine> {
     );
     return out! as number;
   }
+  pcAddTransceiver(arg_0: number, arg_1: string): number {
+    using borrow = __dodo_borrow(this);
+    const out = symbols.__dodo_rtci_ffi_Engine_pc_add_transceiver(
+      borrow.ptr,
+      arg_0,
+      __dodo_encode_str(arg_1),
+    );
+    return out! as number;
+  }
+  pcAttachTrack(
+    arg_0: number,
+    arg_1: number,
+    arg_2: string,
+    arg_3: string,
+  ): number {
+    using borrow = __dodo_borrow(this);
+    const out = symbols.__dodo_rtci_ffi_Engine_pc_attach_track(
+      borrow.ptr,
+      arg_0,
+      arg_1,
+      __dodo_encode_str(arg_2),
+      __dodo_encode_str(arg_3),
+    );
+    return out! as number;
+  }
   pcClose(arg_0: number): number {
     using borrow = __dodo_borrow(this);
     const out = symbols.__dodo_rtci_ffi_Engine_pc_close(borrow.ptr, arg_0);
@@ -589,6 +714,20 @@ export class Engine extends RustPrototype<Engine> {
     );
     return out! as number;
   }
+  pcSetNegotiationOptions(
+    arg_0: number,
+    arg_1: string,
+    arg_2: boolean,
+  ): number {
+    using borrow = __dodo_borrow(this);
+    const out = symbols.__dodo_rtci_ffi_Engine_pc_set_negotiation_options(
+      borrow.ptr,
+      arg_0,
+      __dodo_encode_str(arg_1),
+      arg_2,
+    );
+    return out! as number;
+  }
   pcSetRemoteDescription(arg_0: number, arg_1: string, arg_2: string): number {
     using borrow = __dodo_borrow(this);
     const out = symbols.__dodo_rtci_ffi_Engine_pc_set_remote_description(
@@ -599,9 +738,250 @@ export class Engine extends RustPrototype<Engine> {
     );
     return out! as number;
   }
+  pcTransceivers(
+    arg_0: number,
+    arg_1: Uint8Array<ArrayBuffer>,
+    arg_2: number,
+  ): number {
+    using borrow = __dodo_borrow(this);
+    const out = symbols.__dodo_rtci_ffi_Engine_pc_transceivers(
+      borrow.ptr,
+      arg_0,
+      arg_1,
+      arg_2,
+    );
+    return out! as number;
+  }
   pending(): number {
     using borrow = __dodo_borrow(this);
     const out = symbols.__dodo_rtci_ffi_Engine_pending(borrow.ptr);
+    return out! as number;
+  }
+  receiverMuted(arg_0: number, arg_1: number, arg_2: number): number {
+    using borrow = __dodo_borrow(this);
+    const out = symbols.__dodo_rtci_ffi_Engine_receiver_muted(
+      borrow.ptr,
+      arg_0,
+      arg_1,
+      arg_2,
+    );
+    return out! as number;
+  }
+  receiverParameters(
+    arg_0: number,
+    arg_1: number,
+    arg_2: Uint8Array<ArrayBuffer>,
+    arg_3: number,
+  ): number {
+    using borrow = __dodo_borrow(this);
+    const out = symbols.__dodo_rtci_ffi_Engine_receiver_parameters(
+      borrow.ptr,
+      arg_0,
+      arg_1,
+      arg_2,
+      arg_3,
+    );
+    return out! as number;
+  }
+  receiverReadFrames(arg_0: number, arg_1: number, arg_2: boolean): number {
+    using borrow = __dodo_borrow(this);
+    const out = symbols.__dodo_rtci_ffi_Engine_receiver_read_frames(
+      borrow.ptr,
+      arg_0,
+      arg_1,
+      arg_2,
+    );
+    return out! as number;
+  }
+  receiverReadRtp(arg_0: number, arg_1: number, arg_2: boolean): number {
+    using borrow = __dodo_borrow(this);
+    const out = symbols.__dodo_rtci_ffi_Engine_receiver_read_rtp(
+      borrow.ptr,
+      arg_0,
+      arg_1,
+      arg_2,
+    );
+    return out! as number;
+  }
+  receiverRequestKeyFrame(arg_0: number, arg_1: number): number {
+    using borrow = __dodo_borrow(this);
+    const out = symbols.__dodo_rtci_ffi_Engine_receiver_request_key_frame(
+      borrow.ptr,
+      arg_0,
+      arg_1,
+    );
+    return out! as number;
+  }
+  receiverSources(
+    arg_0: number,
+    arg_1: number,
+    arg_2: boolean,
+    arg_3: Uint8Array<ArrayBuffer>,
+    arg_4: number,
+  ): number {
+    using borrow = __dodo_borrow(this);
+    const out = symbols.__dodo_rtci_ffi_Engine_receiver_sources(
+      borrow.ptr,
+      arg_0,
+      arg_1,
+      arg_2,
+      arg_3,
+      arg_4,
+    );
+    return out! as number;
+  }
+  receiverTransform(arg_0: number, arg_1: number, arg_2: boolean): number {
+    using borrow = __dodo_borrow(this);
+    const out = symbols.__dodo_rtci_ffi_Engine_receiver_transform(
+      borrow.ptr,
+      arg_0,
+      arg_1,
+      arg_2,
+    );
+    return out! as number;
+  }
+  senderFakeFrame(
+    arg_0: number,
+    arg_1: number,
+    arg_2: boolean,
+    arg_3: Uint8Array<ArrayBuffer>,
+    arg_4: number,
+  ): number {
+    using borrow = __dodo_borrow(this);
+    const out = symbols.__dodo_rtci_ffi_Engine_sender_fake_frame(
+      borrow.ptr,
+      arg_0,
+      arg_1,
+      arg_2,
+      arg_3,
+      arg_4,
+    );
+    return out! as number;
+  }
+  senderParameters(
+    arg_0: number,
+    arg_1: number,
+    arg_2: Uint8Array<ArrayBuffer>,
+    arg_3: number,
+  ): number {
+    using borrow = __dodo_borrow(this);
+    const out = symbols.__dodo_rtci_ffi_Engine_sender_parameters(
+      borrow.ptr,
+      arg_0,
+      arg_1,
+      arg_2,
+      arg_3,
+    );
+    return out! as number;
+  }
+  senderSendDtmf(
+    arg_0: number,
+    arg_1: number,
+    arg_2: number,
+    arg_3: number,
+  ): number {
+    using borrow = __dodo_borrow(this);
+    const out = symbols.__dodo_rtci_ffi_Engine_sender_send_dtmf(
+      borrow.ptr,
+      arg_0,
+      arg_1,
+      arg_2,
+      arg_3,
+    );
+    return out! as number;
+  }
+  senderSetPaused(arg_0: number, arg_1: number, arg_2: boolean): number {
+    using borrow = __dodo_borrow(this);
+    const out = symbols.__dodo_rtci_ffi_Engine_sender_set_paused(
+      borrow.ptr,
+      arg_0,
+      arg_1,
+      arg_2,
+    );
+    return out! as number;
+  }
+  senderSetStreams(arg_0: number, arg_1: number, arg_2: string): number {
+    using borrow = __dodo_borrow(this);
+    const out = symbols.__dodo_rtci_ffi_Engine_sender_set_streams(
+      borrow.ptr,
+      arg_0,
+      arg_1,
+      __dodo_encode_str(arg_2),
+    );
+    return out! as number;
+  }
+  senderSetTrackCodec(arg_0: number, arg_1: number, arg_2: string): number {
+    using borrow = __dodo_borrow(this);
+    const out = symbols.__dodo_rtci_ffi_Engine_sender_set_track_codec(
+      borrow.ptr,
+      arg_0,
+      arg_1,
+      __dodo_encode_str(arg_2),
+    );
+    return out! as number;
+  }
+  senderWriteFake(arg_0: number, arg_1: number, arg_2: boolean): number {
+    using borrow = __dodo_borrow(this);
+    const out = symbols.__dodo_rtci_ffi_Engine_sender_write_fake(
+      borrow.ptr,
+      arg_0,
+      arg_1,
+      arg_2,
+    );
+    return out! as number;
+  }
+  senderWriteFrame(
+    arg_0: number,
+    arg_1: number,
+    arg_2: Uint8Array<ArrayBuffer>,
+    arg_3: number,
+    arg_4: number,
+  ): number {
+    using borrow = __dodo_borrow(this);
+    const out = symbols.__dodo_rtci_ffi_Engine_sender_write_frame(
+      borrow.ptr,
+      arg_0,
+      arg_1,
+      arg_2,
+      arg_3,
+      arg_4,
+    );
+    return out! as number;
+  }
+  senderWriteFrameAt(
+    arg_0: number,
+    arg_1: number,
+    arg_2: Uint8Array<ArrayBuffer>,
+    arg_3: number,
+    arg_4: number,
+    arg_5: number,
+  ): number {
+    using borrow = __dodo_borrow(this);
+    const out = symbols.__dodo_rtci_ffi_Engine_sender_write_frame_at(
+      borrow.ptr,
+      arg_0,
+      arg_1,
+      arg_2,
+      arg_3,
+      arg_4,
+      arg_5,
+    );
+    return out! as number;
+  }
+  senderWriteRtp(
+    arg_0: number,
+    arg_1: number,
+    arg_2: Uint8Array<ArrayBuffer>,
+    arg_3: number,
+  ): number {
+    using borrow = __dodo_borrow(this);
+    const out = symbols.__dodo_rtci_ffi_Engine_sender_write_rtp(
+      borrow.ptr,
+      arg_0,
+      arg_1,
+      arg_2,
+      arg_3,
+    );
     return out! as number;
   }
   setLogLevel(arg_0: string): number {
@@ -619,6 +999,55 @@ export class Engine extends RustPrototype<Engine> {
   takeResult(arg_0: Uint8Array<ArrayBuffer>, arg_1: number): number {
     using borrow = __dodo_borrow(this);
     const out = symbols.__dodo_rtci_ffi_Engine_take_result(
+      borrow.ptr,
+      arg_0,
+      arg_1,
+    );
+    return out! as number;
+  }
+  transceiverSetCodecPreferences(
+    arg_0: number,
+    arg_1: number,
+    arg_2: string,
+  ): number {
+    using borrow = __dodo_borrow(this);
+    const out = symbols
+      .__dodo_rtci_ffi_Engine_transceiver_set_codec_preferences(
+        borrow.ptr,
+        arg_0,
+        arg_1,
+        __dodo_encode_str(arg_2),
+      );
+    return out! as number;
+  }
+  transceiverSetDirection(arg_0: number, arg_1: number, arg_2: string): number {
+    using borrow = __dodo_borrow(this);
+    const out = symbols.__dodo_rtci_ffi_Engine_transceiver_set_direction(
+      borrow.ptr,
+      arg_0,
+      arg_1,
+      __dodo_encode_str(arg_2),
+    );
+    return out! as number;
+  }
+  transceiverSetHeaderExtensions(
+    arg_0: number,
+    arg_1: number,
+    arg_2: string,
+  ): number {
+    using borrow = __dodo_borrow(this);
+    const out = symbols
+      .__dodo_rtci_ffi_Engine_transceiver_set_header_extensions(
+        borrow.ptr,
+        arg_0,
+        arg_1,
+        __dodo_encode_str(arg_2),
+      );
+    return out! as number;
+  }
+  transceiverStop(arg_0: number, arg_1: number): number {
+    using borrow = __dodo_borrow(this);
+    const out = symbols.__dodo_rtci_ffi_Engine_transceiver_stop(
       borrow.ptr,
       arg_0,
       arg_1,

@@ -133,7 +133,100 @@ export interface EngineLike {
   pcSetLocalDescription(pc: number, kind: string, sdp: string): number;
   pcSetRemoteDescription(pc: number, kind: string, sdp: string): number;
   setLogLevel(level: string): number;
+  // Media (B3): structured arguments as JSON, as the other calls.
+  pcAddTransceiver(pc: number, arg: string): number;
+  pcAttachTrack(
+    pc: number,
+    key: number,
+    track: string,
+    streams: string,
+  ): number;
+  pcTransceivers(pc: number): string;
+  pcSetNegotiationOptions(
+    pc: number,
+    rtpHeaderEncryptionPolicy: string,
+    alwaysNegotiateDataChannels: boolean,
+  ): number;
+  transceiverSetDirection(pc: number, key: number, direction: string): number;
+  transceiverStop(pc: number, key: number): number;
+  transceiverSetCodecPreferences(
+    pc: number,
+    key: number,
+    codecs: string,
+  ): number;
+  transceiverSetHeaderExtensions(pc: number, key: number, uris: string): number;
+  senderSetTrackCodec(pc: number, key: number, codec: string): number;
+  senderSetPaused(pc: number, key: number, paused: boolean): number;
+  senderSetStreams(pc: number, key: number, streams: string): number;
+  senderParameters(pc: number, key: number): string;
+  receiverParameters(pc: number, key: number): string;
+  receiverSources(pc: number, key: number, contributing: boolean): string;
+  senderWriteRtp(
+    pc: number,
+    key: number,
+    data: Uint8Array<ArrayBuffer>,
+  ): number;
+  senderWriteFrame(
+    pc: number,
+    key: number,
+    data: Uint8Array<ArrayBuffer>,
+    durationMs: number,
+  ): number;
+  senderWriteFrameAt(
+    pc: number,
+    key: number,
+    data: Uint8Array<ArrayBuffer>,
+    durationMs: number,
+    rtpTimestamp: number,
+  ): number;
+  senderWriteFake(pc: number, key: number, stereo: boolean): number;
+  /** `u32 jsonLen`, the JSON, the frame's bytes; `null` on error. */
+  senderFakeFrame(
+    pc: number,
+    key: number,
+    stereo: boolean,
+  ): Uint8Array<ArrayBuffer> | null;
+  receiverTransform(pc: number, key: number, on: boolean): number;
+  receiverReadRtp(pc: number, key: number, on: boolean): number;
+  receiverReadFrames(pc: number, key: number, on: boolean): number;
+  receiverMuted(pc: number, key: number, generation: number): number;
+  senderSendDtmf(
+    pc: number,
+    key: number,
+    event: number,
+    durationMs: number,
+  ): number;
+  receiverRequestKeyFrame(pc: number, key: number): number;
   [Symbol.dispose](): void;
+}
+
+/** A result of `u32 jsonLen` (little-endian), JSON, then a payload: the
+ * JSON with its `data` set to the payload (`null` JSON stays `null`). */
+export function decodeJsonAndBytes(bytes: Uint8Array): unknown {
+  if (bytes.byteLength < 4) {
+    throw new TypeError("rtci-ffi sent a truncated result");
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const len = view.getUint32(0, true);
+  if (4 + len > bytes.byteLength) {
+    throw new TypeError("rtci-ffi sent a truncated result");
+  }
+  const value = JSON.parse(
+    new TextDecoder().decode(bytes.subarray(4, 4 + len)),
+  );
+  if (value !== null && typeof value === "object" && "data" in value) {
+    value.data = bytes.subarray(4 + len);
+  }
+  return value;
+}
+
+/** A byte argument as the `Uint8Array` rtci-ffi takes (no copy for one). */
+function u8(data: ArrayBufferView): Uint8Array<ArrayBuffer> {
+  return (data instanceof Uint8Array ? data : new Uint8Array(
+    data.buffer,
+    data.byteOffset,
+    data.byteLength,
+  )) as Uint8Array<ArrayBuffer>;
 }
 
 /** The waker: a thread-safe callback's pointer, ref'd while the process
@@ -229,43 +322,16 @@ export function toJson(value: unknown): string {
 export const UNSUPPORTED: Readonly<
   Record<string, { what: string; step: string }>
 > = Object.freeze({
-  // RTCIceTransport without a connection.
-  ice_add_remote_candidate: { what: "RTCIceTransport", step: "B3" },
-  ice_create: { what: "RTCIceTransport", step: "B3" },
-  ice_gather: { what: "RTCIceTransport", step: "B3" },
-  ice_local_parameters: { what: "RTCIceTransport", step: "B3" },
-  ice_next_events: { what: "RTCIceTransport", step: "B3" },
-  ice_selected_pair: { what: "RTCIceTransport", step: "B3" },
-  ice_start: { what: "RTCIceTransport", step: "B3" },
-  ice_stop: { what: "RTCIceTransport", step: "B3" },
-  // Media.
-  pc_add_transceiver: { what: "Media (transceivers)", step: "B3" },
-  pc_attach_track: { what: "Media (tracks)", step: "B3" },
-  receiver_muted: { what: "Media (receivers)", step: "B3" },
-  receiver_parameters: { what: "Media (receivers)", step: "B3" },
-  receiver_read_frames: { what: "Media (Deno.webrtc.readFrames)", step: "B3" },
-  receiver_read_rtp: { what: "Media (Deno.webrtc.readRtp)", step: "B3" },
-  receiver_request_key_frame: { what: "Media (key frames)", step: "B3" },
-  receiver_sources: { what: "Media (contributing sources)", step: "B3" },
-  sender_fake_frame: { what: "Media (fake capture)", step: "B3" },
-  sender_parameters: { what: "Media (senders)", step: "B3" },
-  sender_send_dtmf: { what: "Media (DTMF)", step: "B3" },
-  sender_set_paused: { what: "Media (senders)", step: "B3" },
-  sender_set_streams: { what: "Media (senders)", step: "B3" },
-  sender_set_track_codec: { what: "Media (EncodedMediaTrack)", step: "B3" },
-  sender_write_fake: { what: "Media (fake capture)", step: "B3" },
-  sender_write_frame: { what: "Media (EncodedMediaTrack)", step: "B3" },
-  sender_write_rtp: { what: "Media (RTP)", step: "B3" },
-  transceiver_set_codec_preferences: { what: "Media (codecs)", step: "B3" },
-  transceiver_set_direction: { what: "Media (transceivers)", step: "B3" },
-  transceiver_set_header_extensions: {
-    what: "Media (header extensions)",
-    step: "B3",
-  },
-  transceiver_stop: { what: "Media (transceivers)", step: "B3" },
-  // Encoded transforms (and SFrame over them).
-  receiver_transform: { what: "WebRTC Encoded Transform", step: "B4" },
-  sender_write_frame_at: { what: "WebRTC Encoded Transform", step: "B4" },
+  // RTCIceTransport without a connection (rtci-host's IceTransport has no
+  // rtci-ffi calls yet).
+  ice_add_remote_candidate: { what: "RTCIceTransport", step: "ICE" },
+  ice_create: { what: "RTCIceTransport", step: "ICE" },
+  ice_gather: { what: "RTCIceTransport", step: "ICE" },
+  ice_local_parameters: { what: "RTCIceTransport", step: "ICE" },
+  ice_next_events: { what: "RTCIceTransport", step: "ICE" },
+  ice_selected_pair: { what: "RTCIceTransport", step: "ICE" },
+  ice_start: { what: "RTCIceTransport", step: "ICE" },
+  ice_stop: { what: "RTCIceTransport", step: "ICE" },
 });
 
 export function createFfiTransport(options: FfiTransportOptions) {
@@ -745,31 +811,148 @@ export function createFfiTransport(options: FfiTransportOptions) {
     op_webrtc_pc_set_local_description(pc: number, kind: string, sdp: string) {
       num(getEngine().pcSetLocalDescription(pc, kind, sdp));
     },
-    // wpt100:hdrext: only the defaults until media (B3): a data-channel-only
-    // engine has no RTP header extensions to encrypt, and its offers carry
-    // an application section whenever a channel exists.
+    // wpt100:hdrext
     op_webrtc_pc_set_negotiation_options(
-      _pc: number,
+      pc: number,
       rtpHeaderEncryptionPolicy: string,
       alwaysNegotiateDataChannels: boolean,
     ) {
-      if (
-        rtpHeaderEncryptionPolicy !== "negotiate" || alwaysNegotiateDataChannels
-      ) {
-        throw notSupported(
-          classes,
-          "rtpHeaderEncryptionPolicy / alwaysNegotiateDataChannels other than the defaults",
-          "B3",
-        );
-      }
+      num(
+        getEngine().pcSetNegotiationOptions(
+          pc,
+          rtpHeaderEncryptionPolicy,
+          alwaysNegotiateDataChannels,
+        ),
+      );
     },
     op_webrtc_pc_set_remote_description(pc: number, kind: string, sdp: string) {
       return twoPhase(pc, getEngine().pcSetRemoteDescription(pc, kind, sdp));
     },
-    // No transceivers until media (B3): a data-channel-only connection has
-    // none to reconcile.
-    op_webrtc_pc_transceivers(_pc: number) {
-      return [];
+    op_webrtc_pc_transceivers(pc: number) {
+      return json(getEngine().pcTransceivers(pc));
+    },
+
+    // --- Media (B3) -------------------------------------------------------
+    op_webrtc_pc_add_transceiver(pc: number, arg: unknown) {
+      return num(getEngine().pcAddTransceiver(pc, toJson(arg)));
+    },
+    op_webrtc_pc_attach_track(
+      pc: number,
+      key: number,
+      track: unknown,
+      streams: unknown,
+    ) {
+      num(getEngine().pcAttachTrack(pc, key, toJson(track), toJson(streams)));
+    },
+    op_webrtc_transceiver_set_direction(
+      pc: number,
+      key: number,
+      direction: string,
+    ) {
+      num(getEngine().transceiverSetDirection(pc, key, direction));
+    },
+    op_webrtc_transceiver_stop(pc: number, key: number) {
+      num(getEngine().transceiverStop(pc, key));
+    },
+    op_webrtc_transceiver_set_codec_preferences(
+      pc: number,
+      key: number,
+      codecs: unknown,
+    ) {
+      num(getEngine().transceiverSetCodecPreferences(pc, key, toJson(codecs)));
+    },
+    // wpt100:hdrext
+    op_webrtc_transceiver_set_header_extensions(
+      pc: number,
+      key: number,
+      uris: unknown,
+    ) {
+      num(getEngine().transceiverSetHeaderExtensions(pc, key, toJson(uris)));
+    },
+    op_webrtc_sender_set_track_codec(pc: number, key: number, codec: unknown) {
+      num(getEngine().senderSetTrackCodec(pc, key, toJson(codec)));
+    },
+    op_webrtc_sender_set_paused(pc: number, key: number, paused: boolean) {
+      num(getEngine().senderSetPaused(pc, key, paused));
+    },
+    op_webrtc_sender_set_streams(pc: number, key: number, streams: unknown) {
+      num(getEngine().senderSetStreams(pc, key, toJson(streams)));
+    },
+    op_webrtc_sender_parameters(pc: number, key: number) {
+      return json(getEngine().senderParameters(pc, key));
+    },
+    op_webrtc_receiver_parameters(pc: number, key: number) {
+      return json(getEngine().receiverParameters(pc, key));
+    },
+    op_webrtc_receiver_sources(pc: number, key: number, contributing: boolean) {
+      return json(getEngine().receiverSources(pc, key, contributing));
+    },
+    op_webrtc_sender_write_rtp(pc: number, key: number, data: ArrayBufferView) {
+      return num(getEngine().senderWriteRtp(pc, key, u8(data))) === 1;
+    },
+    op_webrtc_sender_write_frame(
+      pc: number,
+      key: number,
+      data: ArrayBufferView,
+      durationMs: number,
+    ) {
+      return num(
+        getEngine().senderWriteFrame(pc, key, u8(data), durationMs),
+      ) ===
+        1;
+    },
+    op_webrtc_sender_write_frame_at(
+      pc: number,
+      key: number,
+      data: ArrayBufferView,
+      durationMs: number,
+      rtpTimestamp: number,
+    ) {
+      return num(
+        getEngine().senderWriteFrameAt(
+          pc,
+          key,
+          u8(data),
+          durationMs,
+          rtpTimestamp >>> 0,
+        ),
+      ) === 1;
+    },
+    op_webrtc_sender_write_fake(pc: number, key: number, stereo: boolean) {
+      return num(getEngine().senderWriteFake(pc, key, stereo)) === 1;
+    },
+    op_webrtc_sender_fake_frame(pc: number, key: number, stereo: boolean) {
+      const e = getEngine();
+      const bytes = e.senderFakeFrame(pc, key, stereo);
+      if (bytes === null) {
+        const code = e.lastErrorCode();
+        throw errorFrom(code < 0 ? code : OPERATION_ERROR);
+      }
+      return decodeJsonAndBytes(bytes);
+    },
+    op_webrtc_receiver_transform(pc: number, key: number, on: boolean) {
+      num(getEngine().receiverTransform(pc, key, on));
+    },
+    op_webrtc_receiver_read_rtp(pc: number, key: number, on: boolean) {
+      num(getEngine().receiverReadRtp(pc, key, on));
+    },
+    // wpt100:mediasink
+    op_webrtc_receiver_read_frames(pc: number, key: number, on: boolean) {
+      num(getEngine().receiverReadFrames(pc, key, on));
+    },
+    op_webrtc_receiver_muted(pc: number, key: number, generation: number) {
+      num(getEngine().receiverMuted(pc, key, generation >>> 0));
+    },
+    op_webrtc_sender_send_dtmf(
+      pc: number,
+      key: number,
+      event: number,
+      durationMs: number,
+    ) {
+      return num(getEngine().senderSendDtmf(pc, key, event, durationMs)) === 1;
+    },
+    op_webrtc_receiver_request_key_frame(pc: number, key: number) {
+      return num(getEngine().receiverRequestKeyFrame(pc, key)) === 1;
     },
     op_webrtc_set_log_level(level: string) {
       num(getEngine().setLogLevel(level));

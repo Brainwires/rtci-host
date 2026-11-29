@@ -96,12 +96,16 @@ use rtci_host::NetworkArg;
 use rtci_host::NetworkOptions;
 use rtci_host::Peer;
 use rtci_host::PeerOptions;
+use rtci_host::media_types::CodecArg;
+use rtci_host::media_types::TrackArg;
+use rtci_host::media_types::TransceiverArg;
 use serde::Deserialize;
 use serde::Serialize;
 
 use crate::buf::InBuf;
 use crate::buf::OutBuf;
 use crate::engine::EngineThread;
+use crate::engine::InRecord;
 use crate::engine::Resource;
 use crate::error::FfiError;
 use crate::error::FfiResult;
@@ -644,6 +648,336 @@ impl Engine {
     })
   }
 
+  // --- Media: transceivers, senders, receivers --------------------------------
+  //
+  // Transceivers are named by the key `pcAddTransceiver` returned. Structured
+  // arguments are the built-in ops' serde structs as JSON; a call that
+  // answers a boolean returns 1 or 0 (or an error code).
+
+  /// `addTransceiver()` / `addTrack()`'s new transceiver: `arg` is the
+  /// built-in op's `TransceiverArg` as JSON (`kind`, `track`, `direction`,
+  /// `streams`, `sendEncodings`, `codec`, `addTrack`). Its key, or an error
+  /// code.
+  fn pc_add_transceiver(&self, pc: u32, arg: JsStr) -> i32 {
+    ffi_guard!(self, {
+      let arg: TransceiverArg = parse_json("RTCRtpTransceiverInit", &arg)?;
+      let key = self.peer_call(pc, move |p| p.add_transceiver(arg))?;
+      handle_i32(key)
+    })
+  }
+
+  /// A track for a transceiver's sender (`addTrack()` reusing one,
+  /// `replaceTrack()`): `track` is `{ id, label }`, `streams` an array of
+  /// stream ids, both JSON. 0 or an error code.
+  fn pc_attach_track(
+    &self,
+    pc: u32,
+    key: u32,
+    track: JsStr,
+    streams: JsStr,
+  ) -> i32 {
+    ffi_guard!(self, {
+      let track: TrackArg = parse_json("MediaStreamTrack", &track)?;
+      let streams: Vec<String> = parse_json("MediaStream ids", &streams)?;
+      self.peer_call(pc, move |p| p.attach_track(key, track, streams))?;
+      Ok(0)
+    })
+  }
+
+  /// `getTransceivers()`: the `TransceiverInfo`s as a JSON array into `out`
+  /// (empty once the connection is closed).
+  fn pc_transceivers(&self, pc: u32, out: OutBuf, cap: u32) -> i32 {
+    ffi_out!(self, out, cap, {
+      to_json(&self.peer_call(pc, |p| p.transceivers())?)
+    })
+  }
+
+  /// `transceiver.direction = direction`. 0 or an error code.
+  fn transceiver_set_direction(
+    &self,
+    pc: u32,
+    key: u32,
+    direction: JsStr,
+  ) -> i32 {
+    let direction = direction.to_string();
+    ffi_guard!(self, {
+      self
+        .peer_call(pc, move |p| p.set_transceiver_direction(key, &direction))?;
+      Ok(0)
+    })
+  }
+
+  /// `transceiver.stop()`. 0 or an error code.
+  fn transceiver_stop(&self, pc: u32, key: u32) -> i32 {
+    ffi_guard!(self, {
+      self.peer_call(pc, move |p| p.stop_transceiver(key))?;
+      Ok(0)
+    })
+  }
+
+  /// `transceiver.setCodecPreferences(codecs)`: `codecs` a JSON array of
+  /// `{ mimeType, clockRate, channels?, sdpFmtpLine? }`. 0 or an error code.
+  fn transceiver_set_codec_preferences(
+    &self,
+    pc: u32,
+    key: u32,
+    codecs: JsStr,
+  ) -> i32 {
+    ffi_guard!(self, {
+      let codecs: Vec<CodecArg> = parse_json("RTCRtpCodec[]", &codecs)?;
+      self.peer_call(pc, move |p| p.set_codec_preferences(key, codecs))?;
+      Ok(0)
+    })
+  }
+
+  /// `transceiver.setHeaderExtensionsToNegotiate()`, by URI (a JSON array).
+  /// 0 or an error code.
+  fn transceiver_set_header_extensions(
+    &self,
+    pc: u32,
+    key: u32,
+    uris: JsStr,
+  ) -> i32 {
+    ffi_guard!(self, {
+      let uris: Vec<String> = parse_json("header extension URIs", &uris)?;
+      self.peer_call(pc, move |p| {
+        p.set_header_extensions_to_negotiate(key, uris)
+      })?;
+      Ok(0)
+    })
+  }
+
+  /// `RTCConfiguration.rtpHeaderEncryptionPolicy` and
+  /// `alwaysNegotiateDataChannels`. 0 or an error code.
+  fn pc_set_negotiation_options(
+    &self,
+    pc: u32,
+    rtp_header_encryption_policy: JsStr,
+    always_negotiate_data_channels: bool,
+  ) -> i32 {
+    let policy = rtp_header_encryption_policy.to_string();
+    ffi_guard!(self, {
+      self.peer_call(pc, move |p| {
+        p.set_negotiation_options(&policy, always_negotiate_data_channels)
+      })?;
+      Ok(0)
+    })
+  }
+
+  /// The sender's track is an encoded track of `codec` (JSON
+  /// `{ mimeType, clockRate, ... }`), or `null`: another track or none.
+  /// 0 or an error code.
+  fn sender_set_track_codec(&self, pc: u32, key: u32, codec: JsStr) -> i32 {
+    ffi_guard!(self, {
+      let codec: Option<CodecArg> = parse_json("RTCRtpCodec", &codec)?;
+      self.peer_call(pc, move |p| p.set_sender_track_codec(key, codec))?;
+      Ok(0)
+    })
+  }
+
+  /// Whether a sender sends (a disabled or ended track pauses it). 0 or an
+  /// error code.
+  fn sender_set_paused(&self, pc: u32, key: u32, paused: bool) -> i32 {
+    ffi_guard!(self, {
+      self.peer_call(pc, move |p| p.set_sender_paused(key, paused))?;
+      Ok(0)
+    })
+  }
+
+  /// `sender.setStreams()`: stream ids as a JSON array. 0 or an error code.
+  fn sender_set_streams(&self, pc: u32, key: u32, streams: JsStr) -> i32 {
+    ffi_guard!(self, {
+      let streams: Vec<String> = parse_json("MediaStream ids", &streams)?;
+      self.peer_call(pc, move |p| p.set_sender_streams(key, streams))?;
+      Ok(0)
+    })
+  }
+
+  /// `sender.getParameters()`'s negotiated part, JSON into `out`.
+  fn sender_parameters(&self, pc: u32, key: u32, out: OutBuf, cap: u32) -> i32 {
+    ffi_out!(self, out, cap, {
+      to_json(&self.peer_call(pc, move |p| p.sender_parameters(key))?)
+    })
+  }
+
+  /// `receiver.getParameters()`, JSON into `out`.
+  fn receiver_parameters(
+    &self,
+    pc: u32,
+    key: u32,
+    out: OutBuf,
+    cap: u32,
+  ) -> i32 {
+    ffi_out!(self, out, cap, {
+      to_json(&self.peer_call(pc, move |p| p.receiver_parameters(key))?)
+    })
+  }
+
+  /// `receiver.getSynchronizationSources()` (or, with `contributing`,
+  /// `getContributingSources()`), a JSON array into `out`.
+  fn receiver_sources(
+    &self,
+    pc: u32,
+    key: u32,
+    contributing: bool,
+    out: OutBuf,
+    cap: u32,
+  ) -> i32 {
+    ffi_out!(self, out, cap, {
+      to_json(
+        &self.peer_call(pc, move |p| p.receiver_sources(key, contributing))?,
+      )
+    })
+  }
+
+  /// Writes an RTP packet (header included, `len` bytes) for a sender:
+  /// 1 when sent, 0 when not (nothing negotiated yet), or an error code.
+  fn sender_write_rtp(&self, pc: u32, key: u32, data: InBuf, len: u32) -> i32 {
+    ffi_guard!(self, {
+      // SAFETY: the shim passes the array and its own length (`buf`).
+      let data = unsafe { data.bytes(len) }?.to_vec();
+      let sent = self.peer_call(pc, move |p| p.write_rtp(key, &data))?;
+      Ok(i32::from(sent))
+    })
+  }
+
+  /// Writes an encoded frame (`len` bytes) for a sender
+  /// (`Deno.webrtc.EncodedMediaTrack`): 1 when sent, 0 when not, or an
+  /// error code.
+  fn sender_write_frame(
+    &self,
+    pc: u32,
+    key: u32,
+    data: InBuf,
+    len: u32,
+    duration_ms: f64,
+  ) -> i32 {
+    ffi_guard!(self, {
+      // SAFETY: the shim passes the array and its own length (`buf`).
+      let data = unsafe { data.bytes(len) }?.to_vec();
+      let sent =
+        self.peer_call(pc, move |p| p.write_frame(key, &data, duration_ms))?;
+      Ok(i32::from(sent))
+    })
+  }
+
+  /// Writes an encoded transform's frame (`len` bytes) at the RTP timestamp
+  /// it was given: 1 when sent, 0 when not, or an error code.
+  fn sender_write_frame_at(
+    &self,
+    pc: u32,
+    key: u32,
+    data: InBuf,
+    len: u32,
+    duration_ms: f64,
+    rtp_timestamp: u32,
+  ) -> i32 {
+    ffi_guard!(self, {
+      // SAFETY: the shim passes the array and its own length (`buf`).
+      let data = unsafe { data.bytes(len) }?.to_vec();
+      let sent = self.peer_call(pc, move |p| {
+        p.write_frame_at(key, &data, duration_ms, rtp_timestamp)
+      })?;
+      Ok(i32::from(sent))
+    })
+  }
+
+  /// Writes a fake capture device's next frame for a sender: 1 when sent,
+  /// 0 when not, or an error code.
+  fn sender_write_fake(&self, pc: u32, key: u32, stereo: bool) -> i32 {
+    ffi_guard!(self, {
+      let sent = self.peer_call(pc, move |p| p.write_fake(key, stereo))?;
+      Ok(i32::from(sent))
+    })
+  }
+
+  /// A fake device's next frame for a sender with an encoded transform, into
+  /// `out` as `u32 jsonLen` (little-endian), the JSON (the built-in op's
+  /// `FakeFrame` with `"data": null`, or `null` when there is no frame
+  /// yet), then the frame's bytes (its `data`).
+  fn sender_fake_frame(
+    &self,
+    pc: u32,
+    key: u32,
+    stereo: bool,
+    out: OutBuf,
+    cap: u32,
+  ) -> i32 {
+    ffi_out!(self, out, cap, {
+      let frame = self.peer_call(pc, move |p| p.fake_frame(key, stereo))?;
+      let mut data = bytes::Bytes::new();
+      let frame = frame.map(|f| {
+        f.map_payload(|payload| {
+          data = payload.into_bytes();
+          InRecord
+        })
+      });
+      Ok::<_, FfiError>(json_and_bytes(&to_json(&frame)?, &data))
+    })
+  }
+
+  /// `receiver.transform` set or cleared: the receiver's frames come as
+  /// `encodedframe` events while it is set. 0 or an error code.
+  fn receiver_transform(&self, pc: u32, key: u32, on: bool) -> i32 {
+    ffi_guard!(self, {
+      self.peer_call(pc, move |p| p.set_receiver_transform(key, on))?;
+      Ok(0)
+    })
+  }
+
+  /// `Deno.webrtc.readRtp()`: whether a receiver's RTP packets come as `rtp`
+  /// events. 0 or an error code.
+  fn receiver_read_rtp(&self, pc: u32, key: u32, on: bool) -> i32 {
+    ffi_guard!(self, {
+      self.peer_call(pc, move |p| p.set_receiver_read_rtp(key, on))?;
+      Ok(0)
+    })
+  }
+
+  /// `Deno.webrtc.readFrames()`: whether a receiver's frames are put
+  /// together and come as `mediaframe` events. 0 or an error code.
+  fn receiver_read_frames(&self, pc: u32, key: u32, on: bool) -> i32 {
+    ffi_guard!(self, {
+      self.peer_call(pc, move |p| p.set_receiver_read_frames(key, on))?;
+      Ok(0)
+    })
+  }
+
+  /// A receiver's track was muted (its remote side stopped sending): the
+  /// next RTP packet unmutes it (`trackunmute` with `generation`). 0 or an
+  /// error code.
+  fn receiver_muted(&self, pc: u32, key: u32, generation: u32) -> i32 {
+    ffi_guard!(self, {
+      self.peer_call(pc, move |p| p.set_receiver_muted(key, generation))?;
+      Ok(0)
+    })
+  }
+
+  /// `RTCDTMFSender`: one telephone event (`event` above 15 is 15): 1 when
+  /// sent, 0 when not, or an error code.
+  fn sender_send_dtmf(
+    &self,
+    pc: u32,
+    key: u32,
+    event: u32,
+    duration_ms: u32,
+  ) -> i32 {
+    ffi_guard!(self, {
+      let sent =
+        self.peer_call(pc, move |p| p.send_dtmf(key, event, duration_ms))?;
+      Ok(i32::from(sent))
+    })
+  }
+
+  /// Asks a receiver's remote sender for a key frame (PLI): 1 when asked,
+  /// 0 when not, or an error code.
+  fn receiver_request_key_frame(&self, pc: u32, key: u32) -> i32 {
+    ffi_guard!(self, {
+      let asked = self.peer_call(pc, move |p| p.request_key_frame(key))?;
+      Ok(i32::from(asked))
+    })
+  }
+
   // --- RTCCertificate -----------------------------------------------------
 
   /// `RTCPeerConnection.generateCertificate(keygenAlgorithm)`, off
@@ -798,6 +1132,18 @@ impl Engine {
 
 /// Not exported.
 impl Engine {
+  /// Runs `f` on connection `pc`, on the engine thread.
+  fn peer_call<R: Send + 'static>(
+    &self,
+    pc: u32,
+    f: impl FnOnce(&Peer) -> rtci_host::Result<R> + Send + 'static,
+  ) -> FfiResult<R> {
+    self.thread.call(move |state| {
+      let peer = state.peer(pc)?;
+      Ok(f(&peer)?)
+    })
+  }
+
   /// Marks the engine poisoned and closes its resources (`ffi_guard!`'s
   /// panic path).
   fn poison(&self) {
@@ -900,6 +1246,23 @@ impl Drop for Engine {
       self.thread.shutdown();
     }));
   }
+}
+
+/// A key or handle as the positive `i32` a call returns.
+fn handle_i32(handle: u32) -> FfiResult<i32> {
+  i32::try_from(handle)
+    .map_err(|_| FfiError::new(error::INTERNAL, "handles ran out"))
+}
+
+/// A JSON and a payload in one result: `u32 jsonLen` (little-endian), the
+/// JSON, the payload.
+fn json_and_bytes(json: &str, payload: &[u8]) -> Vec<u8> {
+  let mut out = Vec::with_capacity(4 + json.len() + payload.len());
+  let len = u32::try_from(json.len()).unwrap_or(u32::MAX);
+  out.extend_from_slice(&len.to_le_bytes());
+  out.extend_from_slice(json.as_bytes());
+  out.extend_from_slice(payload);
+  out
 }
 
 /// An operation id as the positive `i32` the two-phase calls return.
