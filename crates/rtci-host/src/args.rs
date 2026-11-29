@@ -1,4 +1,4 @@
-// Copyright 2026 the Denext authors. MIT OR Apache-2.0.
+// Copyright 2026 Brainwires. MIT OR Apache-2.0.
 
 //! The arguments and results the front ends pass across their boundary
 //! (`serde` types, camelCase as the W3C dictionaries are), with the parsing

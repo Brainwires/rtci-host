@@ -1,4 +1,4 @@
-// Copyright 2026 the Denext authors. MIT OR Apache-2.0.
+// Copyright 2026 Brainwires. MIT OR Apache-2.0.
 
 //! The socket factory ([`NetIo`]): the only place the engine creates
 //! sockets and resolves names. [`PlainNetIo`] is the operating system's own

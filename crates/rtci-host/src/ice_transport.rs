@@ -1,4 +1,4 @@
-// Copyright 2026 the Denext authors. MIT OR Apache-2.0.
+// Copyright 2026 Brainwires. MIT OR Apache-2.0.
 
 //! A standalone `RTCIceTransport` (W3C webrtc-ice, "IceTransport Extensions
 //! for WebRTC"): `new RTCIceTransport()`, then `gather()`, `start()`,

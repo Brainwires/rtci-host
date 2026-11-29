@@ -1,4 +1,4 @@
-// Copyright 2026 the Denext authors. MIT OR Apache-2.0.
+// Copyright 2026 Brainwires. MIT OR Apache-2.0.
 
 //! The host around the sans-I/O [`rtci`] WebRTC engine: everything a
 //! WebRTC implementation needs besides the protocol state machines and the

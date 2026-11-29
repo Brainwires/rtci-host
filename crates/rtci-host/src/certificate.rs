@@ -1,4 +1,4 @@
-// Copyright 2026 the Denext authors. MIT OR Apache-2.0.
+// Copyright 2026 Brainwires. MIT OR Apache-2.0.
 
 //! `RTCCertificate`: DTLS key generation, fingerprints, PEM export and
 //! import, and a per-realm store of certificates by id.

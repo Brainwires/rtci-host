@@ -1,4 +1,4 @@
-// Copyright 2026 the Denext authors. MIT OR Apache-2.0.
+// Copyright 2026 Brainwires. MIT OR Apache-2.0.
 
 //! The crate's error: a W3C / Web IDL exception kind and its message. Each
 //! front end maps [`ErrorKind`] to its own error classes (a `JsError` in the
