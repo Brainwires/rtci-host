@@ -150,10 +150,13 @@ front end fires its `icecandidate` event with a `null` candidate. The peer's end
 is the front end's to pass on: `add_ice_candidate` with an empty candidate (what
 `addIceCandidate()`, `addIceCandidate(null)` and `{candidate: ""}` mean), or
 `a=end-of-candidates` in a remote description. A remote description without
-`a=ice-options:trickle` counts as one too. ICE reports `failed` only with both
-ends signalled (W3C webrtc-pc 5.6.4, rtci 0.3); before that a lost or never
-found path is `disconnected`, and the application restarts ICE or closes on its
-own timer.
+`a=ice-options:trickle` counts as one too. With both ends signalled, ICE reports
+`failed` once the check list is exhausted (W3C webrtc-pc 5.6.4). The host also
+reaches `failed` when the peer's end-of-candidates never arrives, once the
+engine's RFC 8863 peer-reflexive wait runs out
+(`with_ice_failed_without_end_of_candidates(true)`, a departure from rtci's
+default): that is what browsers do, and an application that never relays the
+`null` candidate would otherwise stay `disconnected` for ever.
 
 ### Datagrams too big for the path
 
