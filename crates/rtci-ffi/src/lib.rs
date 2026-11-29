@@ -36,11 +36,20 @@
 //!
 //! # The permission gate
 //!
-//! Until `gate_attach()`, every address is refused ([`gate`]). After it,
-//! each new address is a `gaterequest` the shim answers with `gate_answer`.
-//! rtci-host 0.1 asks synchronously, so an address the shim has not
-//! answered yet is refused at that attempt; the asynchronous gate of the
-//! next rtci-host makes it wait for the answer instead.
+//! Until `gate_attach()`, every address is refused ([`gate`]), and
+//! `pc_create` fails with `INVALID_STATE_ERROR`. After it, each new address
+//! is a `gaterequest` the shim answers with `gate_answer`; the engine waits
+//! for the answer (no socket, lookup or datagram before an allow), and one
+//! that doesn't come within 10 s is a refusal.
+//!
+//! # Two-phase operations
+//!
+//! `pc_set_remote_description` and `pc_add_ice_candidate` return an
+//! operation id (a positive number) once their arguments are checked; the
+//! outcome is the connection's `opdone` event for that id
+//! (`{"type":"opdone","op":3}`, or with
+//! `"error":{"kind":"NotCapable","message":"..."}`), queued once the gate
+//! has answered for every address the operation names.
 
 #[cfg(panic = "abort")]
 compile_error!(
@@ -90,7 +99,6 @@ use crate::error::parse_json;
 use crate::error::to_json;
 use crate::events::EventQueue;
 use crate::events::Waker;
-use crate::gate::GateState;
 
 static NEXT_ENGINE_ID: AtomicU32 = AtomicU32::new(1);
 
@@ -118,7 +126,6 @@ pub struct Engine {
   id: u32,
   thread: EngineThread,
   events: Arc<EventQueue>,
-  gate: Arc<GateState>,
   poisoned: Arc<AtomicBool>,
   certificates: Mutex<CertificateStore>,
   tls: OnceLock<Result<Arc<rustls::ClientConfig>, String>>,
@@ -132,7 +139,6 @@ impl Engine {
   fn new(options: JsStr) -> Self {
     let id = NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed);
     let events = EventQueue::new(id);
-    let gate = GateState::new();
     let poisoned = Arc::new(AtomicBool::new(false));
     let mut failure = None;
     let options = if options.trim().is_empty() {
@@ -151,8 +157,7 @@ impl Engine {
         failure.get_or_insert(e.into());
       }
     }
-    let thread =
-      EngineThread::spawn(id, events.clone(), gate.clone(), poisoned.clone());
+    let thread = EngineThread::spawn(id, events.clone(), poisoned.clone());
     let thread = match thread {
       Ok(thread) => thread,
       Err(e) => {
@@ -178,7 +183,6 @@ impl Engine {
       id,
       thread,
       events,
-      gate,
       poisoned,
       certificates: Mutex::new(CertificateStore::default()),
       tls: OnceLock::new(),
@@ -259,21 +263,31 @@ impl Engine {
   // --- Permission gate ----------------------------------------------------
 
   /// The shim answers `gaterequest` events from now on. Before this every
-  /// address is refused.
-  fn gate_attach(&self) {
-    self.gate.attach();
+  /// address is refused and `pcCreate` fails (`INVALID_STATE_ERROR`): call
+  /// it before creating connections. 0 or an error code.
+  fn gate_attach(&self) -> i32 {
+    ffi_guard!(self, {
+      self.thread.call(|state| {
+        state.gate.attach();
+        Ok(0)
+      })
+    })
   }
 
   /// Answers the `gaterequest` `ticket`: allowed, or refused with `message`
   /// (the permission state, for the error text). 0, or `BAD_RESOURCE` (-9)
-  /// for an unknown or expired ticket.
+  /// when nothing waits for it any more (an unknown ticket, answered
+  /// already, timed out, or its connection closed).
   fn gate_answer(&self, ticket: u32, allow: bool, message: JsStr) -> i32 {
+    let message = message.to_string();
     ffi_guard!(self, {
-      if self.gate.answer(ticket, allow, &message) {
-        Ok(0)
-      } else {
-        Err(FfiError::bad_resource("gate ticket", ticket))
-      }
+      self.thread.call(move |state| {
+        if state.gate.answer(ticket, allow, &message) {
+          Ok(0)
+        } else {
+          Err(FfiError::bad_resource("gate ticket", ticket))
+        }
+      })
     })
   }
 
@@ -282,7 +296,10 @@ impl Engine {
   /// `new RTCPeerConnection(configuration)`: `config` is the JSON of the
   /// built-in op's `ConfigArg` (`iceServers`, `iceTransportPolicy`,
   /// `bundlePolicy`, `certificates` ids, `network` handle). The connection's
-  /// handle, or an error code.
+  /// handle, or an error code (`INVALID_STATE_ERROR` before `gateAttach()`:
+  /// the connection asks the gate for the interface list as it is made, and
+  /// would keep the refusal). The ICE servers are asked of the gate when the
+  /// connection first uses them (a refusal is an `icecandidateerror`).
   fn pc_create(&self, config: JsStr) -> i32 {
     ffi_guard!(self, {
       let config: ConfigArg = parse_json("RTCConfiguration", &config)?;
@@ -294,7 +311,11 @@ impl Engine {
       };
       let certificates = self.certificates_for(&config.certificates)?;
       self.thread.call(move |state| {
-        rtci_host::check_ice_servers(&*state.gate, &specs)?;
+        if !state.gate.is_attached() {
+          return Err(invalid_state(
+            "call gateAttach() before creating an RTCPeerConnection",
+          ));
+        }
         let network = match config.network {
           Some(handle) => Some(state.network(handle)?),
           None => None,
@@ -311,7 +332,7 @@ impl Engine {
             certificates,
             network,
           },
-          state.gate.clone(),
+          state.gate.net_gate(),
           state.io.clone(),
         )?;
         let handle = state.insert(Resource::Peer(peer.clone()));
@@ -350,30 +371,34 @@ impl Engine {
     })
   }
 
-  /// `setRemoteDescription({ type, sdp })`: 0 or an error code.
+  /// `setRemoteDescription({ type, sdp })`, two-phase: the operation's id
+  /// (positive) once the arguments are checked, or an error code (a closed
+  /// connection, an oversized description, an invalid type, a malformed
+  /// candidate). The outcome is the connection's `opdone` event for the id:
+  /// no `error` when the description was applied, else `{ kind, message }`
+  /// (`NotCapable` for a refused address).
   fn pc_set_remote_description(&self, pc: u32, kind: JsStr, sdp: JsStr) -> i32 {
     let (kind, sdp) = (kind.to_string(), sdp.to_string());
     ffi_guard!(self, {
       self.thread.call(move |state| {
-        state.peer(pc)?.set_remote_description(&kind, sdp)?;
-        Ok(0)
+        op_id(state.peer(pc)?.set_remote_description(&kind, sdp)?)
       })
     })
   }
 
-  /// `addIceCandidate(candidate)`: `candidate` is `RTCIceCandidateInit` as
-  /// JSON. 0 or an error code.
+  /// `addIceCandidate(candidate)`, two-phase as `pcSetRemoteDescription`:
+  /// `candidate` is `RTCIceCandidateInit` as JSON. The operation's id, or
+  /// an error code; the outcome is the `opdone` event for the id.
   fn pc_add_ice_candidate(&self, pc: u32, candidate: JsStr) -> i32 {
     ffi_guard!(self, {
       let c: CandidateArg = parse_json("RTCIceCandidateInit", &candidate)?;
       self.thread.call(move |state| {
-        state.peer(pc)?.add_ice_candidate(
+        op_id(state.peer(pc)?.add_ice_candidate(
           c.candidate,
           c.sdp_mid,
           c.sdp_m_line_index,
           c.username_fragment,
-        )?;
-        Ok(0)
+        )?)
       })
     })
   }
@@ -461,7 +486,8 @@ impl Engine {
   }
 
   /// `setConfiguration()`'s ICE servers and policy for the next gathering
-  /// (`config` as in `pcCreate`). 0 or an error code.
+  /// (`config` as in `pcCreate`; the servers are asked of the gate when
+  /// used). 0 or an error code.
   fn pc_set_ice_servers(&self, pc: u32, config: JsStr) -> i32 {
     ffi_guard!(self, {
       let config: ConfigArg = parse_json("RTCConfiguration", &config)?;
@@ -472,7 +498,6 @@ impl Engine {
         None
       };
       self.thread.call(move |state| {
-        rtci_host::check_ice_servers(&*state.gate, &specs)?;
         let relay_only = config.relay_only();
         state.peer(pc)?.set_ice_servers(specs, relay_only, tls);
         Ok(0)
@@ -607,18 +632,26 @@ impl Engine {
     std::panic::catch_unwind(rtci_host::fake_media_devices).unwrap_or(false)
   }
 
-  /// `Deno.webrtc.createNetwork(options)` (options as JSON): a network's
-  /// handle, or an error code. A `port` network binds its sockets now,
-  /// each asked of the gate.
-  fn network_create(&self, options: JsStr) -> i32 {
-    ffi_guard!(self, {
+  /// `Deno.webrtc.createNetwork(options)` (options as JSON), off
+  /// JavaScript's thread: a `port` network binds its sockets before it
+  /// resolves, each bind waiting for the gate's answer (answer the
+  /// `gaterequest`s meanwhile). Resolves to `{ network }` (its handle) or
+  /// `{ error, message }` (an error code and its message: a promise can't
+  /// use the thread's last error; `NOT_CAPABLE` for a refused bind).
+  #[dodo_bindgen(non_blocking)]
+  fn network_create(&self, options: JsStr) -> JsString {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
       let arg: NetworkArg = parse_json("Deno.webrtc.NetworkOptions", &options)?;
       let options = NetworkOptions::parse(arg)?;
-      self.thread.call(move |state| {
-        let network = Network::new(options, &*state.gate, &*state.io)?;
-        Ok(state.insert(Resource::Network(network)) as i32)
-      })
-    })
+      self.create_network(options)
+    }));
+    match result {
+      Ok(Ok(handle)) => JsString(format!("{{\"network\":{handle}}}")),
+      Ok(Err(e)) => error_json(&e),
+      Err(_) => {
+        error_json(&FfiError::new(error::INTERNAL, "network creation failed"))
+      }
+    }
   }
 
   /// The network's shared UDP addresses (`ip:port`), a JSON array.
@@ -668,6 +701,43 @@ impl Engine {
   fn poison(&self) {
     self.poisoned.store(true, Ordering::Release);
     self.thread.close_all();
+  }
+
+  /// Starts `Network::create` on the engine thread and waits (off
+  /// JavaScript's thread) for it: the gate's answers come through other
+  /// calls meanwhile. The engine closing ends the wait.
+  fn create_network(&self, options: NetworkOptions) -> FfiResult<u32> {
+    let (reply, result) = std::sync::mpsc::sync_channel(1);
+    self.thread.call(move |state| {
+      let gate = state.gate.net_gate();
+      let io = state.io.clone();
+      let shared = state.shared();
+      tokio::task::spawn_local(async move {
+        let created = Network::create(options, gate, io).await;
+        let state = shared.upgrade().filter(|s| !s.borrow().closing);
+        let handle = match (created, state) {
+          (Ok(network), Some(state)) => {
+            Ok(state.borrow_mut().insert(Resource::Network(network)))
+          }
+          (Ok(network), None) => {
+            network.close();
+            Err(FfiError::new(
+              error::INVALID_STATE_ERROR,
+              "the engine closed before the network was created",
+            ))
+          }
+          (Err(e), _) => Err(e.into()),
+        };
+        let _ = reply.send(handle);
+      });
+      Ok(())
+    })?;
+    result.recv().unwrap_or_else(|_| {
+      Err(FfiError::new(
+        error::INVALID_STATE_ERROR,
+        "the engine closed before the network was created",
+      ))
+    })
   }
 
   fn store(&self) -> std::sync::MutexGuard<'_, CertificateStore> {
@@ -724,10 +794,18 @@ impl Drop for Engine {
     // drop): a panic here would cross the C boundary.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
       self.events.stop();
-      self.gate.close();
+      // The engine thread refuses whatever is still asking as it ends.
       self.thread.shutdown();
     }));
   }
+}
+
+/// An operation id as the positive `i32` the two-phase calls return.
+fn op_id(id: u32) -> FfiResult<i32> {
+  i32::try_from(id)
+    .ok()
+    .filter(|id| *id > 0)
+    .ok_or_else(|| FfiError::new(error::INTERNAL, "operation ids ran out"))
 }
 
 fn invalid_state(message: &str) -> FfiError {
