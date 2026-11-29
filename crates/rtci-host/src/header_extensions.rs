@@ -1,4 +1,4 @@
-// Copyright 2026 Brainwires. MIT OR Apache-2.0.
+// Copyright 2026 the Denext authors. MIT OR Apache-2.0.
 
 //! What a sender writes in the RTP header extensions it negotiated, for the
 //! ones whose value comes from the media rather than from the transport:

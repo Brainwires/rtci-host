@@ -1,4 +1,4 @@
-// Copyright 2026 Brainwires. MIT OR Apache-2.0.
+// Copyright 2026 the Denext authors. MIT OR Apache-2.0.
 
 //! Media: transceivers, senders and receivers over the engine's RTP stack
 //! (SRTP, RTCP reports, NACK, TWCC), and the codec capabilities.

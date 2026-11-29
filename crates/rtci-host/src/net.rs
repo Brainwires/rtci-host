@@ -1,4 +1,4 @@
-// Copyright 2026 Brainwires. MIT OR Apache-2.0.
+// Copyright 2026 the Denext authors. MIT OR Apache-2.0.
 
 //! `Deno.webrtc.Network`: the server-side network settings the standard
 //! doesn't have, shared by the connections that name it in

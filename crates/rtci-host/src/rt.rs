@@ -1,4 +1,4 @@
-// Copyright 2026 Brainwires. MIT OR Apache-2.0.
+// Copyright 2026 the Denext authors. MIT OR Apache-2.0.
 
 //! The single-threaded task glue the engine runs on: spawning `!Send`
 //! tasks and cancelling them together.

@@ -1,4 +1,4 @@
-// Copyright 2026 Brainwires. MIT OR Apache-2.0.
+// Copyright 2026 the Denext authors. MIT OR Apache-2.0.
 
 //! Encoded frames for WebRTC Encoded Transform (`RTCRtpScriptTransform` on
 //! a receiver): a receiver's RTP packets put back together into the frames
