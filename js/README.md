@@ -154,11 +154,11 @@ deno task vendor:check /path/to/fork   # the vendored files match the fork
 # Over the real library (build it first: crates/rtci-ffi/README.md):
 deno task checksum
 deno test --unstable-ffi \
-  --allow-ffi=$PWD/../crates/rtci-ffi/bindings/ \
+  --allow-ffi \
   --allow-read=$PWD/../crates/rtci-ffi/bindings/,$PWD/../crates/rtci-ffi/Cargo.toml \
   --allow-net=127.0.0.1 --allow-sys=networkInterfaces --no-prompt \
   tests/loopback_test.ts
 # and with no net permission (the "nothing connects" case):
-deno test --unstable-ffi --allow-ffi=$PWD/../crates/rtci-ffi/bindings/ \
+deno test --unstable-ffi --allow-ffi \
   --allow-read=$PWD/../crates/rtci-ffi/bindings/ --no-prompt tests/loopback_test.ts
 ```

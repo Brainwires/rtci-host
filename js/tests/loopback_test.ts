@@ -5,7 +5,7 @@
 //
 //   deno run --allow-read --allow-write js/tools/write_checksum.ts
 //   deno test --unstable-ffi \
-//     --allow-ffi=$PWD/crates/rtci-ffi/bindings/ \
+//     --allow-ffi \
 //     --allow-read=$PWD/crates/rtci-ffi/bindings/,$PWD/crates/rtci-ffi/Cargo.toml \
 //     --allow-net=127.0.0.1 --allow-sys=networkInterfaces --no-prompt \
 //     js/tests/loopback_test.ts

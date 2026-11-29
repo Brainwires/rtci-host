@@ -12,7 +12,7 @@
  * const pc = new RTCPeerConnection();
  * ```
  *
- * Run with `--unstable-ffi --allow-ffi=/abs/path/rtci_ffi.<target>.<ext>`
+ * Run with `--unstable-ffi --allow-ffi` (Deno's pointer views need the bare grant)
  * (never a bare `--allow-ffi`), `--allow-read` of the library and its
  * `.sha256`, and the net permissions the connections need. `--allow-ffi`
  * gives the library full native rights: its permission gate is cooperative,

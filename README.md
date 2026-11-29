@@ -164,7 +164,7 @@ const pc = new RTCPeerConnection();
 
 ```sh
 deno run --unstable-ffi \
-  --allow-ffi=/abs/path/rtci_ffi.<target>.<so|dylib|dll> \
+  --allow-ffi \
   --allow-read=/abs/path/rtci_ffi.<target>.<so|dylib|dll>,/abs/path/rtci_ffi.<target>.<so|dylib|dll>.sha256 \
   --allow-net=... app.ts
 ```
@@ -182,7 +182,7 @@ built-in WebRTC).
   code as `Deno.connect`. Inbound datagrams from any address still reach
   ICE, which authenticates STUN before acting on it.
 - **Library (`rtci-ffi`):**
-  - `--allow-ffi=<path>` grants that library full native rights: it can open
+  - `--allow-ffi` grants that library full native rights: it can open
     any socket, read any file, and ignore the gate. The runtime cannot
     contain it.
   - The shipped library enforces the runtime's net permissions
@@ -202,8 +202,11 @@ built-in WebRTC).
     with the app's privileges. App code can call `engine.gateAnswer(…, true)`
     itself, so the gate guards against the library reaching places the
     *user's flags* forbid, **not** against the app.
-- **Scoping:** use `--allow-ffi=/abs/path/rtci_ffi.<target>.<ext>` and never
-  bare `--allow-ffi`. `--unstable-ffi` is required.
+- **No path-scoped grant:** the generated bindings read results through
+  `Deno.UnsafePointerView`, which Deno allows only under a bare `--allow-ffi`;
+  `--allow-ffi=<path>` fails at load with `NotCapable` (checked on Deno 2.9.6).
+  A bare `--allow-ffi` lets any code in the app load any native library, so
+  treat the grant as full trust. `--unstable-ffi` is required.
 - **Stronger isolation** (the library in a separate process under a kernel
   policy) is out of scope here. The shim is not a sandbox.
 
