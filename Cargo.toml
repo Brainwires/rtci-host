@@ -12,7 +12,8 @@ repository = "https://github.com/Brainwires/rtci-host"
 
 # Versions are semver ranges whose floor is what the Denext-Deno fork's
 # Cargo.lock resolves (train/denext34), so the crate builds against that
-# lockfile unchanged.
+# lockfile unchanged; except rtci, which is the 0.3 line here: the fork's
+# lockfile moves to rtci 0.3 with this crate.
 [workspace.dependencies]
 aws-lc-rs = "1.18.2"
 bytes = "1.12.1"
@@ -21,7 +22,7 @@ libc = "0.2.191"
 log = "0.4.33"
 netif = "0.1.6"
 quinn-udp = { version = "0.5.16", default-features = false }
-rtci = { version = "0.2.1", default-features = false, features = ["crypto-aws-lc-rs"] }
+rtci = { version = "0.3", default-features = false, features = ["crypto-aws-lc-rs"] }
 rustls = { version = "0.23.46", default-features = false, features = ["logging", "std", "tls12", "aws_lc_rs"] }
 rustls-tokio-stream = "0.8.0"
 serde = { version = "1.0.228", features = ["derive"] }
