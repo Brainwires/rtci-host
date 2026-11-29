@@ -12,8 +12,8 @@
  * const pc = new RTCPeerConnection();
  * ```
  *
- * Run with `--unstable-ffi --allow-ffi` (bare: Deno's pointer views refuse a path-scoped grant)
- * , `--allow-read` of the library and its
+ * Run with `--unstable-ffi --allow-ffi` (bare: Deno's pointer views refuse a
+ * path-scoped grant), `--allow-read` of the library and its
  * `.sha256`, and the net permissions the connections need. `--allow-ffi`
  * gives the library full native rights: its permission gate is cooperative,
  * not a sandbox (README, "Using WebRTC on Dodo via rtci-ffi").
