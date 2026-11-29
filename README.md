@@ -70,4 +70,4 @@ Pre-1.0 and not externally audited. Tested with `rtci` 0.2.
 
 ## License
 
-MIT, as the Deno code it was extracted from (see LICENSE-MIT).
+MIT OR Apache-2.0.
