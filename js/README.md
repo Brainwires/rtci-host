@@ -15,6 +15,7 @@ inputs:
 | ------------------ | ------------------------------------------------------------------------------ |
 | `mod.ts`           | `install()` / `load()`: opens the library, builds the API, defines the globals |
 | `library.ts`       | checksum before `dlopen`, `buildId()` after                                    |
+| `engine_abi.ts`    | rtci-ffi's buffer convention under the transport's string-returning `Engine`   |
 | `transport_ffi.ts` | the `transport`: the ops over `Engine`, the waker, the drain, ref/unref        |
 | `events.ts`        | the drain batch format                                                         |
 | `gate.ts`          | answers the engine's `gaterequest`s from `Deno.permissions`                    |
@@ -40,7 +41,9 @@ webrtc.dispose(); // closes every connection, removes the globals
   file). `integrity: "if-present"` accepts a library with no checksum.
 - `bindings`: the generated `rtci_ffi.ts` (default
   `crates/rtci-ffi/bindings/rtci_ffi.ts`); the library sits beside it.
-- `wake: "poll"`: poll the engine instead of the thread-safe callback.
+- `wake` (default `"auto"`): how the engine wakes JavaScript. `"auto"` uses the
+  thread-safe callback under a bare `--allow-ffi` (or `--allow-all`) and polls
+  otherwise; `"thread-safe"` / `"poll"` force one. `api.wake` says which ran.
 - `logLevel`: the engine's log level at start.
 
 `load(options)` builds the same API without touching any global
@@ -99,6 +102,35 @@ Each throws a `DOMException` `NotSupportedError` naming its step:
 - Text messages are decoded with `ignoreBOM`.
 - Received payloads are copied once (the drain) and each event is JSON.
 
+## Permissions
+
+```sh
+deno run --unstable-ffi \
+  --allow-ffi=/abs/path/rtci_ffi.<target>.<so|dylib|dll> \
+  --allow-read=/abs/path/rtci_ffi.<target>.<so|dylib|dll>,/abs/path/rtci_ffi.<target>.<so|dylib|dll>.sha256 \
+  --allow-net=... app.ts
+```
+
+The grant can be scoped to the one library. Every value crosses in buffers the
+shim owns (`engine_abi.ts`, rtci-ffi's `src/buf.rs`): strings in as
+length-prefixed buffers, bytes in as a `Uint8Array` and its length, results out
+into a `Uint8Array` the shim passes, with `takeResult` for one that didn't fit.
+The Deno FFI the shim uses, and what each needs (Deno 2.9's `ext/ffi`):
+
+| API                                         | Permission check                               |
+| ------------------------------------------- | ---------------------------------------------- |
+| `Deno.dlopen(path, symbols)`                | `--allow-ffi` covering `path` (a scoped grant) |
+| a symbol call (`buffer`, number, `pointer`) | none beyond the `dlopen`                       |
+| a `nonblocking` symbol call (`wait`, ...)   | none beyond the `dlopen`                       |
+| `Deno.UnsafeCallback.threadSafe` (waker)    | bare `--allow-ffi`: used only when granted     |
+| `UnsafeCallback.ref()` / `.unref()`         | none                                           |
+| `Deno.UnsafePointer*`, `UnsafeFnPointer`    | bare `--allow-ffi`: never used                 |
+| `Deno.permissions.querySync/requestSync`    | none (they are how the gate answers)           |
+
+Under a scoped grant the engine can't call JavaScript back, so the transport
+polls: a `nonblocking` `Engine.wait(50)` while events are awaited (it returns as
+soon as one is queued), an unref'd 50 ms timer when idle.
+
 ## The permission gate
 
 The library asks the shim before every bind, connect, DNS lookup and first send
@@ -153,12 +185,18 @@ deno task vendor:check /path/to/fork   # the vendored files match the fork
 
 # Over the real library (build it first: crates/rtci-ffi/README.md):
 deno task checksum
-deno test --unstable-ffi \
-  --allow-ffi \
+LIB=$PWD/../crates/rtci-ffi/bindings/rtci_ffi.$(deno eval -p Deno.build.target).so
+# the grant scoped to the library (polling):
+deno test --unstable-ffi --allow-ffi=$LIB \
+  --allow-read=$PWD/../crates/rtci-ffi/bindings/,$PWD/../crates/rtci-ffi/Cargo.toml \
+  --allow-net=127.0.0.1 --allow-sys=networkInterfaces --no-prompt \
+  tests/loopback_test.ts
+# a bare grant (the thread-safe waker):
+deno test --unstable-ffi --allow-ffi \
   --allow-read=$PWD/../crates/rtci-ffi/bindings/,$PWD/../crates/rtci-ffi/Cargo.toml \
   --allow-net=127.0.0.1 --allow-sys=networkInterfaces --no-prompt \
   tests/loopback_test.ts
 # and with no net permission (the "nothing connects" case):
-deno test --unstable-ffi --allow-ffi \
+deno test --unstable-ffi --allow-ffi=$LIB \
   --allow-read=$PWD/../crates/rtci-ffi/bindings/ --no-prompt tests/loopback_test.ts
 ```

@@ -8,21 +8,42 @@ load WebRTC through plain FFI (`Deno.dlopen`), built with
 ## Surface
 
 One class, `Engine` (`new Engine("{}")`, disposed with `using` /
-`[Symbol.dispose]()`), and `buildId()`. Every method is synchronous except
-`generateCertificate`, `networkCreate` and `wait` (Deno's blocking pool, a
-Promise). Disposing waits for those to settle.
+`[Symbol.dispose]()`), and `buildId(out, cap)`. Every method is synchronous
+except `generateCertificate`, `networkCreate` and `wait` (Deno's blocking
+pool, a Promise). Disposing waits for those to settle.
 
-- Results: a number whose negative values are error codes, or a string that
-  is empty on error (successful strings are an SDP or JSON). The error is then
-  `lastErrorCode()` / `lastError()` (per calling thread). The Promise calls
-  resolve to JSON with `{ error, message }` on error instead.
+- **Buffers** (`src/buf.rs`), so a caller needs only `Deno.dlopen` and symbol
+  calls, which `--allow-ffi=<this library>` permits (no pointer views):
+  - strings in: dodo-bindgen's `JsStr` (a length-prefixed `buffer`);
+  - bytes in: a `Uint8Array` and its length (`dcSend(pc, ch, text, data,
+    data.byteLength)`);
+  - results out: a `Uint8Array` and its capacity, `(out, cap)` as the last
+    two arguments; the call returns the result's length `n`. `n <= cap`: it
+    is in `out[0..n]`. `n > cap`: nothing was written and the result waits in
+    the calling thread's slot: `takeResult(out, cap)` with `cap >= n` copies
+    it (returns `n`; still too small, it returns `n` and keeps it; nothing
+    waiting, -9). The call never has to run twice.
+  - `generateCertificate(alg, expiresAtMs, out, cap)` and
+    `networkCreate(options, out, cap)` resolve to the length of the JSON they
+    wrote (`{ error, message }` on error: a Promise can't use the thread's
+    last error). Pass at least 1 KiB: their results are small, and one that
+    doesn't fit becomes an `{ error }` (or -11).
+- **Errors:** a negative number is an error code; the error is then
+  `lastErrorCode()` / `lastError(out, cap)` (per calling thread).
 - Codes: -1 TypeError, -2 SyntaxError, -3 InvalidAccessError,
   -4 InvalidStateError, -5 OperationError, -6 InvalidModificationError,
   -7 NotSupportedError, -8 NotCapable, -9 BadResource, -10 engine poisoned,
   -11 internal error.
-- Events: `setWaker(threadSafeCallback.pointer)`; the callback gets the
-  engine's `id()` when events are queued (once until the next `drain`), and
-  `drain(maxBytes)` returns them in one buffer (format in `src/events.rs`).
+- **Events:** `drainSize(maxBytes)` is the size of the batch a drain takes
+  now (0: nothing queued; at least the oldest event); `drain(out, cap)` takes
+  the events that fit, returns the bytes written (format in
+  `src/events.rs`), or the size the oldest needs when it doesn't fit (nothing
+  taken). Allocate `drainSize(n)` bytes and drain exactly that batch.
+- **Waking:** `setWaker(threadSafeCallback.pointer)`: the callback gets the
+  engine's `id()` when events are queued (once until the next drain). A
+  `Deno.UnsafeCallback` needs a bare `--allow-ffi`; under a scoped grant,
+  poll with `wait(timeoutMs)` (resolves to how many events are queued, as
+  soon as one is) and `pending()`.
 
 ## The permission gate
 
@@ -71,8 +92,8 @@ Handle 0 (the engine): `gaterequest`. A connection's handle: `icecandidate`,
 `null` when its events end (after `pcClose`). The JSON is rtci-host's
 `JsEvent`; an event with a `data` key gets the record's bytes as `data`.
 
-`--allow-ffi` gives the library full native rights: its gate is cooperative,
-not a sandbox.
+`--allow-ffi` gives the library full native rights, scoped grant or not: its
+gate is cooperative, not a sandbox.
 
 ## Building the bindings
 

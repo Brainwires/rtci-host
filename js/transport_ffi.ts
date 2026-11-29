@@ -8,7 +8,8 @@
 //   JSON, results come back as JSON; a negative number or an empty string
 //   is an error, thrown as front end A's class (errors.ts).
 // - Events: the engine calls a thread-safe callback (the waker) when events
-//   are queued; it drains them in one call (events.ts), answers the gate's
+//   are queued, or JavaScript polls it (`wake: "poll"`, the only way under a
+//   path-scoped `--allow-ffi`); it drains them (events.ts), answers the gate's
 //   requests (handle 0, gate.ts) and resolves each connection's
 //   `pc_next_events` promise with its batch.
 // - Keeping the process alive: the factories `refOpPromise` /
@@ -171,9 +172,11 @@ export interface FfiTransportOptions {
   createEngine: () => EngineLike;
   gate: Gate;
   /** `"thread-safe"` (default): the engine wakes JavaScript through a
-   * thread-safe callback. `"poll"`: JavaScript polls (`Engine.wait` while
-   * events are awaited, an unref'd timer otherwise), for a runtime whose
-   * thread-safe callbacks misbehave, and for the benchmarks. */
+   * thread-safe callback, which needs a bare `--allow-ffi`. `"poll"`:
+   * JavaScript polls (`Engine.wait` while events are awaited, an unref'd
+   * timer otherwise): under a path-scoped `--allow-ffi=<library>`, on a
+   * runtime whose thread-safe callbacks misbehave, and for the benchmarks.
+   * (`mod.ts`'s `resolveWake` picks one.) */
   wake?: "thread-safe" | "poll";
   createWaker?: WakerFactory;
   /** The most bytes one drain takes (default 4 MiB; 0: everything). */
@@ -879,6 +882,10 @@ export function createFfiTransport(options: FfiTransportOptions) {
     },
     get engineStarted() {
       return engine !== null;
+    },
+    /** How the engine wakes JavaScript. */
+    get wake(): "thread-safe" | "poll" {
+      return pollMode ? "poll" : "thread-safe";
     },
   };
 }

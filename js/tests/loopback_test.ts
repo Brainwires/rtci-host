@@ -1,19 +1,24 @@
 // Copyright 2026 Brainwires. MIT OR Apache-2.0.
 
 // A data channel between two connections in this process, over the real
-// rtci-ffi library (build it and write its checksum first; README):
+// rtci-ffi library (build it and write its checksum first; README). With
+// the grant scoped to the one library (the engine then polls: a scoped grant
+// doesn't allow Deno.UnsafeCallback):
 //
 //   deno run --allow-read --allow-write js/tools/write_checksum.ts
-//   deno test --unstable-ffi \
-//     --allow-ffi \
+//   LIB=$PWD/crates/rtci-ffi/bindings/rtci_ffi.$(deno eval -p Deno.build.target).so
+//   deno test --unstable-ffi --allow-ffi=$LIB \
 //     --allow-read=$PWD/crates/rtci-ffi/bindings/,$PWD/crates/rtci-ffi/Cargo.toml \
 //     --allow-net=127.0.0.1 --allow-sys=networkInterfaces --no-prompt \
 //     js/tests/loopback_test.ts
 //
-// And the gate's other side: with no net permission, nothing connects.
+// With a bare `--allow-ffi` in place of `--allow-ffi=$LIB`, the same tests
+// run over the thread-safe waker. And the gate's other side: with no net
+// permission, nothing connects.
 
 import { assertEquals } from "@std/assert";
 import { load, type RtciWebRtc } from "../mod.ts";
+import { DEFAULT_BINDINGS, libraryFileName } from "../library.ts";
 
 // deno-lint-ignore no-explicit-any
 type Any = any;
@@ -53,6 +58,15 @@ async function connect(api: RtciWebRtc, timeoutMs: number) {
 
 const netState =
   (await Deno.permissions.query({ name: "net", host: "127.0.0.1" })).state;
+const libraryPath = new URL(`./${libraryFileName()}`, DEFAULT_BINDINGS)
+  .pathname;
+/** `--allow-ffi` (bare) or `--allow-all`. */
+const ffiBare = (await Deno.permissions.query({ name: "ffi" })).state ===
+  "granted";
+/** `--allow-ffi=<the library>`: the library granted, nothing else. */
+const ffiScoped = !ffiBare &&
+  (await Deno.permissions.query({ name: "ffi", path: libraryPath })).state ===
+    "granted";
 
 Deno.test({
   name: "loopback: a data channel carries a message (--allow-net=127.0.0.1)",
@@ -63,7 +77,36 @@ Deno.test({
   async fn() {
     const api = await load({ prompt: false });
     try {
+      assertEquals(api.wake, ffiBare ? "thread-safe" : "poll");
       assertEquals(await connect(api, 10_000), "hello over rtci-ffi");
+    } finally {
+      api.dispose();
+    }
+  },
+});
+
+Deno.test({
+  name:
+    "loopback: under --allow-ffi=<the library> alone, a data channel carries a message",
+  // Run with the scoped grant (header): the library's own path, no bare
+  // --allow-ffi, so a pointer view or a callback anywhere would throw
+  // NotCapable.
+  ignore: netState !== "granted" || !ffiScoped,
+  sanitizeOps: false,
+  sanitizeResources: false,
+  async fn() {
+    const api = await load({ prompt: false });
+    try {
+      assertEquals(api.wake, "poll");
+      assertEquals(await connect(api, 10_000), "hello over rtci-ffi");
+      // A certificate (a nonblocking call) and a stats call (a result that
+      // takes the takeResult path once it outgrows the first buffer) too.
+      const { RTCPeerConnection } = api.classes;
+      const cert = await RTCPeerConnection.generateCertificate({
+        name: "ECDSA",
+        namedCurve: "P-256",
+      });
+      assertEquals(cert.getFingerprints()[0].algorithm, "sha-256");
     } finally {
       api.dispose();
     }

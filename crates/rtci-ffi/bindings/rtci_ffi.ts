@@ -18,22 +18,22 @@ const __dodo_lib = new URL(
 );
 export const { symbols } = Deno.dlopen(__dodo_lib, {
   __dodo_rtci_ffi_Engine_drop: { parameters: ["pointer"], result: "void" },
-  __dodo_rtci_ffi_build_id: { parameters: [], result: "pointer" },
+  __dodo_rtci_ffi_build_id: { parameters: ["buffer", "u32"], result: "i32" },
   __dodo_rtci_ffi_Engine_capabilities: {
-    parameters: ["pointer", "buffer", "bool"],
-    result: "pointer",
+    parameters: ["pointer", "buffer", "bool", "buffer", "u32"],
+    result: "i32",
   },
   __dodo_rtci_ffi_Engine_certificate_drop: {
     parameters: ["pointer", "u32"],
     result: "void",
   },
   __dodo_rtci_ffi_Engine_certificate_from_pem: {
-    parameters: ["pointer", "buffer"],
-    result: "pointer",
+    parameters: ["pointer", "buffer", "buffer", "u32"],
+    result: "i32",
   },
   __dodo_rtci_ffi_Engine_certificate_to_pem: {
-    parameters: ["pointer", "u32"],
-    result: "pointer",
+    parameters: ["pointer", "u32", "buffer", "u32"],
+    result: "i32",
   },
   __dodo_rtci_ffi_Engine_clear_waker: {
     parameters: ["pointer"],
@@ -48,7 +48,7 @@ export const { symbols } = Deno.dlopen(__dodo_lib, {
     result: "i32",
   },
   __dodo_rtci_ffi_Engine_dc_send: {
-    parameters: ["pointer", "u32", "u32", "bool", "buffer"],
+    parameters: ["pointer", "u32", "u32", "bool", "buffer", "u32"],
     result: "f64",
   },
   __dodo_rtci_ffi_Engine_dc_set_low_threshold: {
@@ -56,8 +56,12 @@ export const { symbols } = Deno.dlopen(__dodo_lib, {
     result: "i32",
   },
   __dodo_rtci_ffi_Engine_drain: {
+    parameters: ["pointer", "buffer", "u32"],
+    result: "i32",
+  },
+  __dodo_rtci_ffi_Engine_drain_size: {
     parameters: ["pointer", "u32"],
-    result: "pointer",
+    result: "u32",
   },
   __dodo_rtci_ffi_Engine_fake_media_devices: {
     parameters: ["pointer"],
@@ -72,8 +76,8 @@ export const { symbols } = Deno.dlopen(__dodo_lib, {
     result: "i32",
   },
   __dodo_rtci_ffi_Engine_generate_certificate: {
-    parameters: ["pointer", "buffer", "f64"],
-    result: "pointer",
+    parameters: ["pointer", "buffer", "f64", "buffer", "u32"],
+    result: "i32",
     nonblocking: true,
   },
   __dodo_rtci_ffi_Engine_id: { parameters: ["pointer"], result: "u32" },
@@ -82,29 +86,29 @@ export const { symbols } = Deno.dlopen(__dodo_lib, {
     result: "bool",
   },
   __dodo_rtci_ffi_Engine_last_error: {
-    parameters: ["pointer"],
-    result: "pointer",
+    parameters: ["pointer", "buffer", "u32"],
+    result: "i32",
   },
   __dodo_rtci_ffi_Engine_last_error_code: {
     parameters: ["pointer"],
     result: "i32",
   },
   __dodo_rtci_ffi_Engine_network_addresses: {
-    parameters: ["pointer", "u32"],
-    result: "pointer",
+    parameters: ["pointer", "u32", "buffer", "u32"],
+    result: "i32",
   },
   __dodo_rtci_ffi_Engine_network_close: {
     parameters: ["pointer", "u32"],
     result: "i32",
   },
   __dodo_rtci_ffi_Engine_network_create: {
-    parameters: ["pointer", "buffer"],
-    result: "pointer",
+    parameters: ["pointer", "buffer", "buffer", "u32"],
+    result: "i32",
     nonblocking: true,
   },
   __dodo_rtci_ffi_Engine_network_tcp_addresses: {
-    parameters: ["pointer", "u32"],
-    result: "pointer",
+    parameters: ["pointer", "u32", "buffer", "u32"],
+    result: "i32",
   },
   __dodo_rtci_ffi_Engine_new: { parameters: ["buffer"], result: "pointer" },
   __dodo_rtci_ffi_Engine_pc_add_ice_candidate: {
@@ -120,32 +124,32 @@ export const { symbols } = Deno.dlopen(__dodo_lib, {
     result: "i32",
   },
   __dodo_rtci_ffi_Engine_pc_create_answer: {
-    parameters: ["pointer", "u32"],
-    result: "pointer",
+    parameters: ["pointer", "u32", "buffer", "u32"],
+    result: "i32",
   },
   __dodo_rtci_ffi_Engine_pc_create_data_channel: {
-    parameters: ["pointer", "u32", "buffer"],
-    result: "pointer",
+    parameters: ["pointer", "u32", "buffer", "buffer", "u32"],
+    result: "i32",
   },
   __dodo_rtci_ffi_Engine_pc_create_offer: {
-    parameters: ["pointer", "u32", "bool"],
-    result: "pointer",
+    parameters: ["pointer", "u32", "bool", "buffer", "u32"],
+    result: "i32",
   },
   __dodo_rtci_ffi_Engine_pc_descriptions: {
-    parameters: ["pointer", "u32"],
-    result: "pointer",
+    parameters: ["pointer", "u32", "buffer", "u32"],
+    result: "i32",
   },
   __dodo_rtci_ffi_Engine_pc_get_stats: {
-    parameters: ["pointer", "u32", "u32", "bool", "bool"],
-    result: "pointer",
+    parameters: ["pointer", "u32", "u32", "bool", "bool", "buffer", "u32"],
+    result: "i32",
   },
   __dodo_rtci_ffi_Engine_pc_ice_selected_pair: {
-    parameters: ["pointer", "u32"],
-    result: "pointer",
+    parameters: ["pointer", "u32", "buffer", "u32"],
+    result: "i32",
   },
   __dodo_rtci_ffi_Engine_pc_selected_pair: {
-    parameters: ["pointer", "u32"],
-    result: "pointer",
+    parameters: ["pointer", "u32", "buffer", "u32"],
+    result: "i32",
   },
   __dodo_rtci_ffi_Engine_pc_set_ice_servers: {
     parameters: ["pointer", "u32", "buffer"],
@@ -168,6 +172,10 @@ export const { symbols } = Deno.dlopen(__dodo_lib, {
     parameters: ["pointer", "function"],
     result: "void",
   },
+  __dodo_rtci_ffi_Engine_take_result: {
+    parameters: ["pointer", "buffer", "u32"],
+    result: "i32",
+  },
   __dodo_rtci_ffi_Engine_wait: {
     parameters: ["pointer", "u32"],
     result: "u32",
@@ -175,28 +183,6 @@ export const { symbols } = Deno.dlopen(__dodo_lib, {
   },
   __dodo_js_free: { parameters: ["pointer"], result: "void" },
 });
-
-function __dodo_view(
-  view: ArrayBufferView<ArrayBuffer> & { readonly length: number },
-): BigUint64Array<ArrayBuffer> {
-  const ptr = view.length === 0
-    ? 0n
-    : BigInt(Deno.UnsafePointer.value(Deno.UnsafePointer.of(view)));
-  return new BigUint64Array([ptr, BigInt(view.length)]);
-}
-
-function __dodo_decode_vec<T extends ArrayBufferView<ArrayBuffer>>(
-  raw: Deno.PointerValue,
-  ctor: new (length: number) => T,
-): T {
-  const view = new Deno.UnsafePointerView(raw!);
-  const out = new ctor(Number(view.getBigUint64(8)));
-  if (out.byteLength > 0) {
-    new Deno.UnsafePointerView(view.getPointer(0)!).copyInto(out);
-  }
-  symbols.__dodo_js_free(raw);
-  return out;
-}
 
 const __dodo_encoder = new TextEncoder();
 const __dodo_decoder = new TextDecoder();
@@ -224,34 +210,53 @@ export class Engine extends RustPrototype<Engine> {
   [Symbol.dispose]() {
     __dodo_dispose(this, symbols.__dodo_rtci_ffi_Engine_drop);
   }
-  capabilities(arg_0: string, arg_1: boolean): string {
+  capabilities(
+    arg_0: string,
+    arg_1: boolean,
+    arg_2: Uint8Array<ArrayBuffer>,
+    arg_3: number,
+  ): number {
     using borrow = __dodo_borrow(this);
     const out = symbols.__dodo_rtci_ffi_Engine_capabilities(
       borrow.ptr,
       __dodo_encode_str(arg_0),
       arg_1,
+      arg_2,
+      arg_3,
     );
-    return __dodo_decode_str(out);
+    return out! as number;
   }
   certificateDrop(arg_0: number) {
     using borrow = __dodo_borrow(this);
     symbols.__dodo_rtci_ffi_Engine_certificate_drop(borrow.ptr, arg_0);
   }
-  certificateFromPem(arg_0: string): string {
+  certificateFromPem(
+    arg_0: string,
+    arg_1: Uint8Array<ArrayBuffer>,
+    arg_2: number,
+  ): number {
     using borrow = __dodo_borrow(this);
     const out = symbols.__dodo_rtci_ffi_Engine_certificate_from_pem(
       borrow.ptr,
       __dodo_encode_str(arg_0),
+      arg_1,
+      arg_2,
     );
-    return __dodo_decode_str(out);
+    return out! as number;
   }
-  certificateToPem(arg_0: number): string {
+  certificateToPem(
+    arg_0: number,
+    arg_1: Uint8Array<ArrayBuffer>,
+    arg_2: number,
+  ): number {
     using borrow = __dodo_borrow(this);
     const out = symbols.__dodo_rtci_ffi_Engine_certificate_to_pem(
       borrow.ptr,
       arg_0,
+      arg_1,
+      arg_2,
     );
-    return __dodo_decode_str(out);
+    return out! as number;
   }
   clearWaker() {
     using borrow = __dodo_borrow(this);
@@ -276,6 +281,7 @@ export class Engine extends RustPrototype<Engine> {
     arg_1: number,
     arg_2: boolean,
     arg_3: Uint8Array<ArrayBuffer>,
+    arg_4: number,
   ): number {
     using borrow = __dodo_borrow(this);
     const out = symbols.__dodo_rtci_ffi_Engine_dc_send(
@@ -283,7 +289,8 @@ export class Engine extends RustPrototype<Engine> {
       arg_0,
       arg_1,
       arg_2,
-      __dodo_view(arg_3),
+      arg_3,
+      arg_4,
     );
     return out! as number;
   }
@@ -297,10 +304,15 @@ export class Engine extends RustPrototype<Engine> {
     );
     return out! as number;
   }
-  drain(arg_0: number): Uint8Array<ArrayBuffer> {
+  drain(arg_0: Uint8Array<ArrayBuffer>, arg_1: number): number {
     using borrow = __dodo_borrow(this);
-    const out = symbols.__dodo_rtci_ffi_Engine_drain(borrow.ptr, arg_0);
-    return __dodo_decode_vec(out, Uint8Array);
+    const out = symbols.__dodo_rtci_ffi_Engine_drain(borrow.ptr, arg_0, arg_1);
+    return out! as number;
+  }
+  drainSize(arg_0: number): number {
+    using borrow = __dodo_borrow(this);
+    const out = symbols.__dodo_rtci_ffi_Engine_drain_size(borrow.ptr, arg_0);
+    return out! as number;
   }
   fakeMediaDevices(): boolean {
     using borrow = __dodo_borrow(this);
@@ -322,18 +334,26 @@ export class Engine extends RustPrototype<Engine> {
     const out = symbols.__dodo_rtci_ffi_Engine_gate_attach(borrow.ptr);
     return out! as number;
   }
-  async generateCertificate(arg_0: string, arg_1: number): Promise<string> {
+  async generateCertificate(
+    arg_0: string,
+    arg_1: number,
+    arg_2: Uint8Array<ArrayBuffer>,
+    arg_3: number,
+  ): Promise<number> {
     using borrow = await __dodo_borrow_async(this);
     const pin_0 = __dodo_encode_str(arg_0);
-    const pinned = [pin_0, arg_0];
+    const pin_2 = arg_2;
+    const pinned = [pin_0, arg_0, pin_2, arg_2];
     __dodo_pinned.add(pinned);
     try {
       const out = await symbols.__dodo_rtci_ffi_Engine_generate_certificate(
         borrow.ptr,
         pin_0,
         arg_1,
+        pin_2,
+        arg_3,
       );
-      return __dodo_decode_str(out);
+      return out! as number;
     } finally {
       __dodo_pinned.delete(pinned);
     }
@@ -348,51 +368,74 @@ export class Engine extends RustPrototype<Engine> {
     const out = symbols.__dodo_rtci_ffi_Engine_is_poisoned(borrow.ptr);
     return out! as boolean;
   }
-  lastError(): string {
+  lastError(arg_0: Uint8Array<ArrayBuffer>, arg_1: number): number {
     using borrow = __dodo_borrow(this);
-    const out = symbols.__dodo_rtci_ffi_Engine_last_error(borrow.ptr);
-    return __dodo_decode_str(out);
+    const out = symbols.__dodo_rtci_ffi_Engine_last_error(
+      borrow.ptr,
+      arg_0,
+      arg_1,
+    );
+    return out! as number;
   }
   lastErrorCode(): number {
     using borrow = __dodo_borrow(this);
     const out = symbols.__dodo_rtci_ffi_Engine_last_error_code(borrow.ptr);
     return out! as number;
   }
-  networkAddresses(arg_0: number): string {
+  networkAddresses(
+    arg_0: number,
+    arg_1: Uint8Array<ArrayBuffer>,
+    arg_2: number,
+  ): number {
     using borrow = __dodo_borrow(this);
     const out = symbols.__dodo_rtci_ffi_Engine_network_addresses(
       borrow.ptr,
       arg_0,
+      arg_1,
+      arg_2,
     );
-    return __dodo_decode_str(out);
+    return out! as number;
   }
   networkClose(arg_0: number): number {
     using borrow = __dodo_borrow(this);
     const out = symbols.__dodo_rtci_ffi_Engine_network_close(borrow.ptr, arg_0);
     return out! as number;
   }
-  async networkCreate(arg_0: string): Promise<string> {
+  async networkCreate(
+    arg_0: string,
+    arg_1: Uint8Array<ArrayBuffer>,
+    arg_2: number,
+  ): Promise<number> {
     using borrow = await __dodo_borrow_async(this);
     const pin_0 = __dodo_encode_str(arg_0);
-    const pinned = [pin_0, arg_0];
+    const pin_1 = arg_1;
+    const pinned = [pin_0, arg_0, pin_1, arg_1];
     __dodo_pinned.add(pinned);
     try {
       const out = await symbols.__dodo_rtci_ffi_Engine_network_create(
         borrow.ptr,
         pin_0,
+        pin_1,
+        arg_2,
       );
-      return __dodo_decode_str(out);
+      return out! as number;
     } finally {
       __dodo_pinned.delete(pinned);
     }
   }
-  networkTcpAddresses(arg_0: number): string {
+  networkTcpAddresses(
+    arg_0: number,
+    arg_1: Uint8Array<ArrayBuffer>,
+    arg_2: number,
+  ): number {
     using borrow = __dodo_borrow(this);
     const out = symbols.__dodo_rtci_ffi_Engine_network_tcp_addresses(
       borrow.ptr,
       arg_0,
+      arg_1,
+      arg_2,
     );
-    return __dodo_decode_str(out);
+    return out! as number;
   }
   constructor(arg_0: string) {
     super(symbols.__dodo_rtci_ffi_Engine_new(__dodo_encode_str(arg_0)));
@@ -419,46 +462,74 @@ export class Engine extends RustPrototype<Engine> {
     );
     return out! as number;
   }
-  pcCreateAnswer(arg_0: number): string {
+  pcCreateAnswer(
+    arg_0: number,
+    arg_1: Uint8Array<ArrayBuffer>,
+    arg_2: number,
+  ): number {
     using borrow = __dodo_borrow(this);
     const out = symbols.__dodo_rtci_ffi_Engine_pc_create_answer(
       borrow.ptr,
       arg_0,
+      arg_1,
+      arg_2,
     );
-    return __dodo_decode_str(out);
+    return out! as number;
   }
-  pcCreateDataChannel(arg_0: number, arg_1: string): string {
+  pcCreateDataChannel(
+    arg_0: number,
+    arg_1: string,
+    arg_2: Uint8Array<ArrayBuffer>,
+    arg_3: number,
+  ): number {
     using borrow = __dodo_borrow(this);
     const out = symbols.__dodo_rtci_ffi_Engine_pc_create_data_channel(
       borrow.ptr,
       arg_0,
       __dodo_encode_str(arg_1),
+      arg_2,
+      arg_3,
     );
-    return __dodo_decode_str(out);
+    return out! as number;
   }
-  pcCreateOffer(arg_0: number, arg_1: boolean): string {
+  pcCreateOffer(
+    arg_0: number,
+    arg_1: boolean,
+    arg_2: Uint8Array<ArrayBuffer>,
+    arg_3: number,
+  ): number {
     using borrow = __dodo_borrow(this);
     const out = symbols.__dodo_rtci_ffi_Engine_pc_create_offer(
       borrow.ptr,
       arg_0,
       arg_1,
+      arg_2,
+      arg_3,
     );
-    return __dodo_decode_str(out);
+    return out! as number;
   }
-  pcDescriptions(arg_0: number): string {
+  pcDescriptions(
+    arg_0: number,
+    arg_1: Uint8Array<ArrayBuffer>,
+    arg_2: number,
+  ): number {
     using borrow = __dodo_borrow(this);
     const out = symbols.__dodo_rtci_ffi_Engine_pc_descriptions(
       borrow.ptr,
       arg_0,
+      arg_1,
+      arg_2,
     );
-    return __dodo_decode_str(out);
+    return out! as number;
   }
   pcGetStats(
     arg_0: number,
     arg_1: number,
     arg_2: boolean,
     arg_3: boolean,
-  ): string {
+    arg_4: Uint8Array<ArrayBuffer>,
+    arg_5: number,
+  ): number {
     using borrow = __dodo_borrow(this);
     const out = symbols.__dodo_rtci_ffi_Engine_pc_get_stats(
       borrow.ptr,
@@ -466,24 +537,38 @@ export class Engine extends RustPrototype<Engine> {
       arg_1,
       arg_2,
       arg_3,
+      arg_4,
+      arg_5,
     );
-    return __dodo_decode_str(out);
+    return out! as number;
   }
-  pcIceSelectedPair(arg_0: number): string {
+  pcIceSelectedPair(
+    arg_0: number,
+    arg_1: Uint8Array<ArrayBuffer>,
+    arg_2: number,
+  ): number {
     using borrow = __dodo_borrow(this);
     const out = symbols.__dodo_rtci_ffi_Engine_pc_ice_selected_pair(
       borrow.ptr,
       arg_0,
+      arg_1,
+      arg_2,
     );
-    return __dodo_decode_str(out);
+    return out! as number;
   }
-  pcSelectedPair(arg_0: number): string {
+  pcSelectedPair(
+    arg_0: number,
+    arg_1: Uint8Array<ArrayBuffer>,
+    arg_2: number,
+  ): number {
     using borrow = __dodo_borrow(this);
     const out = symbols.__dodo_rtci_ffi_Engine_pc_selected_pair(
       borrow.ptr,
       arg_0,
+      arg_1,
+      arg_2,
     );
-    return __dodo_decode_str(out);
+    return out! as number;
   }
   pcSetIceServers(arg_0: number, arg_1: string): number {
     using borrow = __dodo_borrow(this);
@@ -531,13 +616,22 @@ export class Engine extends RustPrototype<Engine> {
     using borrow = __dodo_borrow(this);
     symbols.__dodo_rtci_ffi_Engine_set_waker(borrow.ptr, arg_0);
   }
+  takeResult(arg_0: Uint8Array<ArrayBuffer>, arg_1: number): number {
+    using borrow = __dodo_borrow(this);
+    const out = symbols.__dodo_rtci_ffi_Engine_take_result(
+      borrow.ptr,
+      arg_0,
+      arg_1,
+    );
+    return out! as number;
+  }
   async wait(arg_0: number): Promise<number> {
     using borrow = await __dodo_borrow_async(this);
     const out = await symbols.__dodo_rtci_ffi_Engine_wait(borrow.ptr, arg_0);
     return out! as number;
   }
 }
-export function buildId(): string {
-  const out = symbols.__dodo_rtci_ffi_build_id();
-  return __dodo_decode_str(out);
+export function buildId(arg_0: Uint8Array<ArrayBuffer>, arg_1: number): number {
+  const out = symbols.__dodo_rtci_ffi_build_id(arg_0, arg_1);
+  return out! as number;
 }

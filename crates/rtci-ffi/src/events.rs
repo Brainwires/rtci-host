@@ -2,8 +2,8 @@
 
 //! The event queue between the engine thread and JavaScript: the engine
 //! pushes records, a notifier thread calls the JavaScript waker (at most one
-//! wake outstanding), and JavaScript takes a batch with one synchronous
-//! `drain` call.
+//! wake outstanding) or JavaScript polls (`wait`), and JavaScript takes a
+//! batch into a buffer of its own: `batch_size`, then `drain_into`.
 //!
 //! The batch format (little-endian):
 //!
@@ -167,6 +167,71 @@ impl EventQueue {
     encode(&taken, size)
   }
 
+  /// The size of the batch `drain(max_bytes)` would take now (0 when
+  /// nothing is queued): what to allocate for `drain_into`.
+  pub fn batch_size(&self, max_bytes: u32) -> usize {
+    let limit = if max_bytes == 0 {
+      usize::MAX
+    } else {
+      max_bytes as usize
+    };
+    let inner = self.lock();
+    let mut size = 4usize;
+    for (i, record) in inner.records.iter().enumerate() {
+      let len = record.encoded_len();
+      if i > 0 && size.saturating_add(len) > limit {
+        break;
+      }
+      size = size.saturating_add(len);
+    }
+    if inner.records.is_empty() { 0 } else { size }
+  }
+
+  /// Takes the records that fit in `out`, oldest first, and writes them as
+  /// one batch; returns the bytes written (0 when nothing is queued). When
+  /// even the oldest doesn't fit, nothing is taken and the size it needs
+  /// (more than `out.len()`) is returned. Only this takes records, so a
+  /// buffer of `batch_size(n)` bytes takes exactly that batch. Wakes as
+  /// `drain` does.
+  pub fn drain_into(&self, out: &mut [u8]) -> usize {
+    let mut inner = self.lock();
+    let Some(first) = inner.records.front() else {
+      return 0;
+    };
+    let first = 4usize.saturating_add(first.encoded_len());
+    if first > out.len() {
+      return first;
+    }
+    let mut size = 4usize;
+    let mut count = 0usize;
+    while let Some(next) = inner.records.front() {
+      let len = next.encoded_len();
+      if size.saturating_add(len) > out.len() {
+        break;
+      }
+      let Some(record) = inner.records.pop_front() else {
+        break;
+      };
+      let at = size;
+      out[at..at + 4].copy_from_slice(&record.handle.to_le_bytes());
+      let json_end = at + 8 + record.json.len();
+      out[at + 4..at + 8].copy_from_slice(&len_u32(record.json.len()));
+      out[at + 8..json_end].copy_from_slice(&record.json);
+      out[json_end..json_end + 4].copy_from_slice(&len_u32(record.bin.len()));
+      out[json_end + 4..at + len].copy_from_slice(&record.bin);
+      size += len;
+      count += 1;
+    }
+    out[..4].copy_from_slice(&len_u32(count));
+    if inner.records.is_empty() {
+      inner.armed = true;
+      inner.wake_requested = false;
+    } else {
+      self.request_wake(&mut inner);
+    }
+    size
+  }
+
   /// Sets the waker; JavaScript is woken at once if records are waiting.
   pub fn set_waker(&self, waker: Waker) {
     let mut inner = self.lock();
@@ -250,8 +315,12 @@ impl EventQueue {
   }
 }
 
+fn len_u32(n: usize) -> [u8; 4] {
+  u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes()
+}
+
 fn put_u32(out: &mut Vec<u8>, n: usize) {
-  out.extend_from_slice(&u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes());
+  out.extend_from_slice(&len_u32(n));
 }
 
 fn encode(records: &[Record], size: usize) -> Vec<u8> {

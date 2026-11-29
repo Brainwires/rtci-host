@@ -14,7 +14,7 @@
   },
   "tasks": {
     "check": "deno check mod.ts tools/ tests/",
-    "test:unit": "deno test --allow-read=.. tests/drain_test.ts tests/errors_test.ts tests/gate_test.ts tests/transport_test.ts tests/vendor_test.ts",
+    "test:unit": "deno test --allow-read=.. tests/drain_test.ts tests/engine_abi_test.ts tests/errors_test.ts tests/gate_test.ts tests/transport_test.ts tests/vendor_test.ts",
     "vendor:sync": "deno run --allow-read --allow-write tools/sync_vendor.ts",
     "vendor:check": "deno run --allow-read tools/sync_vendor.ts --check",
     "checksum": "deno run --allow-read --allow-write tools/write_checksum.ts"

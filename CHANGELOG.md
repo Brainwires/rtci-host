@@ -11,6 +11,19 @@ may break).
 
 #### Changed
 
+- Every value crosses in a buffer the caller provides, so the shim runs
+  under `--allow-ffi=<the library>`: results go to an `(out, cap)` pair and
+  the call returns their length (`takeResult` for one that didn't fit),
+  `dcSend` takes the bytes and their length, `drain(out, cap)` fills a buffer
+  sized by the new `drainSize(maxBytes)`, `lastError` and `buildId` write to
+  a buffer too, and `generateCertificate` / `networkCreate` resolve to the
+  length of the JSON they wrote. No call returns a `JsString` / `JsVec` or
+  takes a `JsSlice` (dodo-bindgen reads those through `Deno.UnsafePointer*`,
+  which only a bare `--allow-ffi` permits).
+- The shim (`js/`) reads results through `engine_abi.ts` and picks how the
+  engine wakes it (`wake: "auto"`, the default): the thread-safe callback
+  under a bare `--allow-ffi`, polling under a scoped one (a
+  `Deno.UnsafeCallback` needs the bare grant). `api.wake` says which.
 - The gate is rtci-host's `AskGate`: the engine waits for the shim's
   `gateAnswer` (10 s, then a refusal) instead of refusing an address the
   shim hasn't answered yet. The `gaterequest` event keeps its shape.

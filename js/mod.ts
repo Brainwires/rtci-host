@@ -12,11 +12,14 @@
  * const pc = new RTCPeerConnection();
  * ```
  *
- * Run with `--unstable-ffi --allow-ffi` (bare: Deno's pointer views refuse a
- * path-scoped grant), `--allow-read` of the library and its
- * `.sha256`, and the net permissions the connections need. `--allow-ffi`
- * gives the library full native rights: its permission gate is cooperative,
- * not a sandbox (README, "Using WebRTC on Dodo via rtci-ffi").
+ * Run with `--unstable-ffi --allow-ffi=/abs/path/rtci_ffi.<target>.<ext>`
+ * (scoped to the one library), `--allow-read` of the library and its
+ * `.sha256`, and the net permissions the connections need. Every value
+ * crosses in buffers the shim owns, so nothing needs a bare `--allow-ffi`;
+ * the engine then wakes JavaScript by polling (`wake: "auto"`), as only a
+ * bare grant allows the thread-safe callback. `--allow-ffi` gives the
+ * library full native rights: its permission gate is cooperative, not a
+ * sandbox (README, "Using WebRTC on Dodo via rtci-ffi").
  *
  * @module
  */
@@ -29,6 +32,7 @@ import identityScript from "./vendor/06_identity.js";
 import { createEnv, DELTAS } from "./env.ts";
 import { createGate, type PermissionsLike } from "./gate.ts";
 import { type LibraryOptions, loadLibrary } from "./library.ts";
+import { adaptEngine } from "./engine_abi.ts";
 import {
   createFfiTransport,
   type EngineLike,
@@ -44,8 +48,11 @@ export interface LoadOptions extends LibraryOptions {
   /** Ask the user about a `prompt` permission state (default `true`; with
    * `false` only granted permissions allow, as `--no-prompt`). */
   prompt?: boolean;
-  /** How the engine wakes JavaScript (default `"thread-safe"`). */
-  wake?: "thread-safe" | "poll";
+  /** How the engine wakes JavaScript. `"auto"` (default): the thread-safe
+   * callback under a bare `--allow-ffi` (or `--allow-all`), else polling: a
+   * path-scoped grant doesn't allow `Deno.UnsafeCallback`, and asking for it
+   * would prompt. */
+  wake?: "auto" | "thread-safe" | "poll";
   /** The engine's log level at start (`Deno.webrtc.setLogLevel`'s names). */
   logLevel?: string;
   /** Tests: the permissions the gate answers from. */
@@ -104,26 +111,48 @@ export interface RtciWebRtc {
   installed: readonly string[];
   /** Front end B's known differences from the built-in front end. */
   deltas: readonly string[];
+  /** How the engine wakes JavaScript (`wake`, resolved). */
+  wake: "thread-safe" | "poll";
   /** Closes every connection, ends the engine's threads, and removes the
    * globals `install()` defined. */
   dispose(): void;
+}
+
+/** `wake: "auto"` resolved: the thread-safe callback only when the `ffi`
+ * permission is granted without a path (creating a `Deno.UnsafeCallback`
+ * checks that; under `--allow-ffi=<library>` it would throw or prompt). */
+export function resolveWake(
+  wake: LoadOptions["wake"],
+  permissions: Pick<PermissionsLike, "querySync"> = Deno
+    .permissions as unknown as PermissionsLike,
+): "thread-safe" | "poll" {
+  if (wake === "thread-safe" || wake === "poll") return wake;
+  try {
+    return permissions.querySync({ name: "ffi" }).state === "granted"
+      ? "thread-safe"
+      : "poll";
+  } catch {
+    return "poll";
+  }
 }
 
 /** Opens the library and builds the API without touching any global. */
 export async function load(options: LoadOptions = {}): Promise<RtciWebRtc> {
   const lib = await loadLibrary(options);
   const transport = createFfiTransport({
-    createEngine: () =>
-      new lib.Engine(
-        JSON.stringify(
-          options.logLevel ? { logLevel: options.logLevel } : {},
+    createEngine: (): EngineLike =>
+      adaptEngine(
+        new lib.Engine(
+          JSON.stringify(
+            options.logLevel ? { logLevel: options.logLevel } : {},
+          ),
         ),
-      ) as EngineLike,
+      ),
     gate: createGate({
       prompt: options.prompt,
       permissions: options.permissions,
     }),
-    wake: options.wake,
+    wake: resolveWake(options.wake),
   });
   return build(transport, []);
 }
@@ -165,6 +194,7 @@ export function build(
     webrtc: webrtc.webrtcNs,
     installed,
     deltas: DELTAS,
+    wake: transport.wake,
     dispose() {
       globalThis.removeEventListener("unload", unload);
       transport.dispose();

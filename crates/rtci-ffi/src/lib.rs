@@ -18,12 +18,23 @@
 //! # Results and errors
 //!
 //! dodo-bindgen has no `Result`, so a call that can fail returns a number
-//! whose negative values are error codes (`error::TYPE_ERROR` ...), or a
-//! string that is empty on error (a successful one is an SDP or JSON, never
-//! empty). The error's code and message are then the calling thread's
+//! whose negative values are error codes (`error::TYPE_ERROR` ...). The
+//! error's code and message are then the calling thread's
 //! [`Engine::last_error_code`] / [`Engine::last_error`]. Structured
 //! arguments and results are JSON, the same camelCase dictionaries the
 //! built-in front end's ops take and return.
+//!
+//! # Buffers, and a path-scoped `--allow-ffi`
+//!
+//! Every value crosses in a buffer the caller provides ([`buf`]): strings
+//! in as dodo-bindgen's `JsStr`, bytes in as a `Uint8Array` and its length,
+//! results out into a `Uint8Array` and its capacity (the call returns the
+//! result's length; one that didn't fit waits for `takeResult`). The
+//! generated bindings then use only `Deno.dlopen` and symbol calls, which
+//! `--allow-ffi=<this library>` permits; no pointer view, no pointer value.
+//! The thread-safe waker (`setWaker`) needs a `Deno.UnsafeCallback`, which
+//! only a bare `--allow-ffi` permits: under a scoped grant the shim polls
+//! with `wait` instead.
 //!
 //! # Events
 //!
@@ -56,6 +67,7 @@ compile_error!(
   "rtci-ffi catches panics at its C boundary: build it with panic = \"unwind\""
 );
 
+pub mod buf;
 mod engine;
 pub mod error;
 pub mod events;
@@ -71,10 +83,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::SystemTime;
 
-use dodo_bindgen::JsSlice;
 use dodo_bindgen::JsStr;
-use dodo_bindgen::JsString;
-use dodo_bindgen::JsVec;
 use dodo_bindgen::dodo_bindgen;
 use rtci_host::CandidateArg;
 use rtci_host::CertificateStore;
@@ -90,6 +99,8 @@ use rtci_host::PeerOptions;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::buf::InBuf;
+use crate::buf::OutBuf;
 use crate::engine::EngineThread;
 use crate::engine::Resource;
 use crate::error::FfiError;
@@ -110,11 +121,31 @@ struct EngineOptions {
   log_level: Option<String>,
 }
 
-/// The library's version, for the shim's check that it loaded the build it
-/// was made for.
+/// The library's version (`rtci-ffi/0.1.0`), for the shim's check that it
+/// loaded the build it was made for: written to `out` (capacity `cap`), its
+/// length returned ([`buf`]).
 #[dodo_bindgen]
-fn build_id() -> JsString {
-  JsString(format!("rtci-ffi/{}", env!("CARGO_PKG_VERSION")))
+fn build_id(out: OutBuf, cap: u32) -> i32 {
+  let id = format!("rtci-ffi/{}", env!("CARGO_PKG_VERSION"));
+  // SAFETY: the shim passes the array and its own length (`buf`).
+  unsafe { buf::put(&out, cap, id.into_bytes()) }.unwrap_or(error::INTERNAL)
+}
+
+/// The body of a call whose result goes to `out` / `cap` ([`buf`]):
+/// `ffi_out!(self, out, cap, { body })`, where `body` is an `FfiResult` of a
+/// `String` or `Vec<u8>`. Returns the result's length, or an error code (as
+/// `ffi_guard!`).
+macro_rules! ffi_out {
+  ($engine:expr, $out:ident, $cap:ident, $body:block) => {
+    $crate::error::guarded(
+      || $engine.poison(),
+      || {
+        let value: Vec<u8> = $body?.into();
+        // SAFETY: the shim passes the array and its own length (`buf`).
+        unsafe { $crate::buf::put(&$out, $cap, value) }
+      },
+    )
+  };
 }
 
 /// One WebRTC engine: its threads, its connections and networks, its
@@ -205,9 +236,27 @@ impl Engine {
     error::last_error().code
   }
 
-  /// The calling thread's last error message.
-  fn last_error(&self) -> JsString {
-    JsString(error::last_error().message)
+  /// The calling thread's last error message, into `out` ([`buf`]).
+  fn last_error(&self, out: OutBuf, cap: u32) -> i32 {
+    let message = error::last_error().message.into_bytes();
+    // SAFETY: the shim passes the array and its own length (`buf`).
+    unsafe { buf::put(&out, cap, message) }.unwrap_or(error::INTERNAL)
+  }
+
+  /// Copies this thread's result that didn't fit its buffer (a call
+  /// returned a length over its capacity) into `out`: its length (still
+  /// kept when `cap` is too small again), or `BAD_RESOURCE` (-9) when none
+  /// waits. The slot holds one result: take it before the next call.
+  fn take_result(&self, out: OutBuf, cap: u32) -> i32 {
+    // SAFETY: the shim passes the array and its own length (`buf`).
+    match unsafe { buf::take(&out, cap) } {
+      Ok(n) => n,
+      Err(e) => {
+        let code = e.code;
+        error::set_last_error(e);
+        code
+      }
+    }
   }
 
   // --- Events -------------------------------------------------------------
@@ -226,20 +275,36 @@ impl Engine {
     self.events.clear_waker();
   }
 
-  /// Takes the queued events, up to about `maxBytes` (0: all), as one
-  /// buffer: `u32 count`, then per event `u32 handle`, `u32 jsonLen`, JSON,
-  /// `u32 binLen`, payload (little-endian). An event whose JSON has a `data`
-  /// key gets the payload as `data`; a `null` event is the end of the
-  /// resource's events. Events left over wake JavaScript again.
-  fn drain(&self, max_bytes: u32) -> JsVec<u8> {
+  /// The size of the batch a drain would take now, up to about `maxBytes`
+  /// (0: no limit; always at least the oldest event): what to allocate for
+  /// `drain`. 0 when nothing is queued.
+  fn drain_size(&self, max_bytes: u32) -> u32 {
+    let events = self.events.clone();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+      events.batch_size(max_bytes)
+    }))
+    .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+    .unwrap_or(0)
+  }
+
+  /// Takes the queued events that fit in `out` (capacity `cap`), oldest
+  /// first, written as one batch: `u32 count`, then per event `u32 handle`,
+  /// `u32 jsonLen`, JSON, `u32 binLen`, payload (little-endian). An event
+  /// whose JSON has a `data` key gets the payload as `data`; a `null` event
+  /// is the end of the resource's events. Returns the bytes written (0:
+  /// nothing queued), or, when even the oldest event doesn't fit, the size
+  /// it needs (over `cap`; nothing taken). A buffer of `drainSize(n)` bytes
+  /// takes exactly that batch. Events left over wake JavaScript again.
+  fn drain(&self, out: OutBuf, cap: u32) -> i32 {
     let events = self.events.clone();
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-      events.drain(max_bytes)
+      // SAFETY: the shim passes the array and its own length (`buf`).
+      events.drain_into(unsafe { out.as_mut_slice(cap) })
     })) {
-      Ok(buf) => JsVec(buf),
+      Ok(n) => i32::try_from(n).unwrap_or(error::INTERNAL),
       Err(_) => {
         self.poison();
-        JsVec(0u32.to_le_bytes().to_vec())
+        error::POISONED
       }
     }
   }
@@ -342,21 +407,27 @@ impl Engine {
     })
   }
 
-  /// `createOffer()`: the SDP, or `""` on error.
-  fn pc_create_offer(&self, pc: u32, ice_restart: bool) -> JsString {
-    ffi_guard!(self, {
-      self.thread.call(move |state| {
-        Ok(JsString(state.peer(pc)?.create_offer(ice_restart)?))
-      })
+  /// `createOffer()`: the SDP, into `out` ([`buf`]).
+  fn pc_create_offer(
+    &self,
+    pc: u32,
+    ice_restart: bool,
+    out: OutBuf,
+    cap: u32,
+  ) -> i32 {
+    ffi_out!(self, out, cap, {
+      self
+        .thread
+        .call(move |state| Ok(state.peer(pc)?.create_offer(ice_restart)?))
     })
   }
 
-  /// `createAnswer()`: the SDP, or `""` on error.
-  fn pc_create_answer(&self, pc: u32) -> JsString {
-    ffi_guard!(self, {
+  /// `createAnswer()`: the SDP, into `out` ([`buf`]).
+  fn pc_create_answer(&self, pc: u32, out: OutBuf, cap: u32) -> i32 {
+    ffi_out!(self, out, cap, {
       self
         .thread
-        .call(move |state| Ok(JsString(state.peer(pc)?.create_answer()?)))
+        .call(move |state| Ok(state.peer(pc)?.create_answer()?))
     })
   }
 
@@ -404,9 +475,10 @@ impl Engine {
   }
 
   /// The four description slots (`currentLocal`, `pendingLocal`,
-  /// `currentRemote`, `pendingRemote`, each `[type, sdp]` or `null`), JSON.
-  fn pc_descriptions(&self, pc: u32) -> JsString {
-    ffi_guard!(self, {
+  /// `currentRemote`, `pendingRemote`, each `[type, sdp]` or `null`), JSON
+  /// into `out`.
+  fn pc_descriptions(&self, pc: u32, out: OutBuf, cap: u32) -> i32 {
+    ffi_out!(self, out, cap, {
       self
         .thread
         .call(move |state| to_json(&state.peer(pc)?.descriptions()))
@@ -415,9 +487,15 @@ impl Engine {
 
   /// `createDataChannel(label, init)`: `init` is the built-in op's
   /// `DataChannelArg` as JSON. `{ channel, id }` as JSON (`channel` is the
-  /// engine's handle for it, `id` the stream id or `null`).
-  fn pc_create_data_channel(&self, pc: u32, init: JsStr) -> JsString {
-    ffi_guard!(self, {
+  /// engine's handle for it, `id` the stream id or `null`), into `out`.
+  fn pc_create_data_channel(
+    &self,
+    pc: u32,
+    init: JsStr,
+    out: OutBuf,
+    cap: u32,
+  ) -> i32 {
+    ffi_out!(self, out, cap, {
       let arg: DataChannelArg = parse_json("RTCDataChannelInit", &init)?;
       let init = arg.to_init()?;
       self.thread.call(move |state| {
@@ -433,15 +511,18 @@ impl Engine {
 
   /// `getStats(selector)`: with `selected`, `key` names a transceiver whose
   /// sender (`sender`) or receiver is the selector. The stats dictionaries
-  /// as a JSON array (timestamps relative to the wall clock at the call).
+  /// as a JSON array (timestamps relative to the wall clock at the call),
+  /// into `out`.
   fn pc_get_stats(
     &self,
     pc: u32,
     key: u32,
     selected: bool,
     sender: bool,
-  ) -> JsString {
-    ffi_guard!(self, {
+    out: OutBuf,
+    cap: u32,
+  ) -> i32 {
+    ffi_out!(self, out, cap, {
       self.thread.call(move |state| {
         to_json(&state.peer(pc)?.stats(selected.then_some((key, sender)))?)
       })
@@ -460,9 +541,9 @@ impl Engine {
   }
 
   /// The selected pair's `[local, remote, "udp" | "tcp"]` addresses once
-  /// the connection has sent on one, else `null`, as JSON.
-  fn pc_selected_pair(&self, pc: u32) -> JsString {
-    ffi_guard!(self, {
+  /// the connection has sent on one, else `null`, as JSON into `out`.
+  fn pc_selected_pair(&self, pc: u32, out: OutBuf, cap: u32) -> i32 {
+    ffi_out!(self, out, cap, {
       self.thread.call(move |state| {
         let peer = state.peer(pc)?;
         let protocol = if peer.selected_is_tcp() { "tcp" } else { "udp" };
@@ -476,9 +557,9 @@ impl Engine {
   }
 
   /// `getSelectedCandidatePair()`: `{ local, remote }` with each
-  /// candidate's fields, or `null`, as JSON.
-  fn pc_ice_selected_pair(&self, pc: u32) -> JsString {
-    ffi_guard!(self, {
+  /// candidate's fields, or `null`, as JSON into `out`.
+  fn pc_ice_selected_pair(&self, pc: u32, out: OutBuf, cap: u32) -> i32 {
+    ffi_out!(self, out, cap, {
       self
         .thread
         .call(move |state| to_json(&state.peer(pc)?.ice_selected_pair()))
@@ -507,18 +588,21 @@ impl Engine {
 
   // --- RTCDataChannel -----------------------------------------------------
 
-  /// `send(data)`: the channel's buffered amount after it, or an error code
-  /// (a number, as the amount can pass `i32`).
+  /// `send(data)`: `data` is `len` bytes ([`buf`]). The channel's buffered
+  /// amount after it, or an error code (a number, as the amount can pass
+  /// `i32`).
   fn dc_send(
     &self,
     pc: u32,
     channel: u32,
     text: bool,
-    data: JsSlice<u8>,
+    data: InBuf,
+    len: u32,
   ) -> f64 {
-    // Copied once here, as the built-in op copies into the engine.
-    let data = data.to_vec();
     ffi_guard!(self, {
+      // Copied once here, as the built-in op copies into the engine.
+      // SAFETY: the shim passes the array and its own length (`buf`).
+      let data = unsafe { data.bytes(len) }?.to_vec();
       self.thread.call(move |state| {
         Ok(f64::from(state.peer(pc)?.send(channel, text, &data)?))
       })
@@ -564,43 +648,51 @@ impl Engine {
 
   /// `RTCPeerConnection.generateCertificate(keygenAlgorithm)`, off
   /// JavaScript's thread: `algorithm` is WebCrypto's dictionary as JSON,
-  /// `expiresAtMs` the expiry on the JavaScript clock. Resolves to
+  /// `expiresAtMs` the expiry on the JavaScript clock. Writes
   /// `{ id, expires, fingerprints }`, or `{ error, message }` (an error code
-  /// and its message: a promise can't use the thread's last error).
+  /// and its message: a promise can't use the thread's last error), to
+  /// `out` and resolves to its length. Pass at least 1 KiB: a result that
+  /// doesn't fit becomes an `{ error }` (the pool thread's result slot is
+  /// out of reach), or -11 when not even that fits.
   #[dodo_bindgen(non_blocking)]
   fn generate_certificate(
     &self,
     algorithm: JsStr,
     expires_at_ms: f64,
-  ) -> JsString {
+    out: OutBuf,
+    cap: u32,
+  ) -> i32 {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
       let alg: KeygenArg = parse_json("keygenAlgorithm", &algorithm)?;
       let cert = rtci_host::generate_certificate(&alg, expires_at_ms)?;
       let info = self.store().insert(cert)?;
       to_json(&info)
     }));
-    match result {
+    let json = match result {
       Ok(Ok(json)) => json,
       Ok(Err(e)) => error_json(&e),
       Err(_) => error_json(&FfiError::new(
         error::OPERATION_ERROR,
         "certificate generation failed",
       )),
-    }
+    };
+    // SAFETY: the generated code pins the array for the call (`buf`).
+    unsafe { buf::put_bounded(&out, cap, json.as_bytes()) }
   }
 
-  /// `Deno.webrtc.exportCertificate`: the key and certificate as PEM.
-  fn certificate_to_pem(&self, id: u32) -> JsString {
-    ffi_guard!(self, {
+  /// `Deno.webrtc.exportCertificate`: the key and certificate as PEM, into
+  /// `out`.
+  fn certificate_to_pem(&self, id: u32, out: OutBuf, cap: u32) -> i32 {
+    ffi_out!(self, out, cap, {
       let cert = self.store().get(id)?;
-      Ok(JsString(rtci_host::certificate_to_pem(&cert)?))
+      rtci_host::certificate_to_pem(&cert).map_err(FfiError::from)
     })
   }
 
   /// Imports an exported certificate: `{ id, expires, fingerprints }` as
-  /// JSON.
-  fn certificate_from_pem(&self, pem: JsStr) -> JsString {
-    ffi_guard!(self, {
+  /// JSON into `out`.
+  fn certificate_from_pem(&self, pem: JsStr, out: OutBuf, cap: u32) -> i32 {
+    ffi_out!(self, out, cap, {
       let cert = rtci_host::certificate_from_pem(&pem)?;
       to_json(&self.store().insert(cert)?)
     })
@@ -617,10 +709,16 @@ impl Engine {
   // --- Capabilities, networks, logging --------------------------------------
 
   /// `RTCRtpSender/Receiver.getCapabilities(kind)` as JSON (`null` for an
-  /// unknown kind).
-  fn capabilities(&self, kind: JsStr, sender: bool) -> JsString {
+  /// unknown kind), into `out`.
+  fn capabilities(
+    &self,
+    kind: JsStr,
+    sender: bool,
+    out: OutBuf,
+    cap: u32,
+  ) -> i32 {
     let kind = kind.to_string();
-    ffi_guard!(self, {
+    ffi_out!(self, out, cap, {
       self.thread.call(move |_| {
         to_json(&rtci_host::media_types::capabilities(&kind, sender)?)
       })
@@ -635,37 +733,41 @@ impl Engine {
   /// `Deno.webrtc.createNetwork(options)` (options as JSON), off
   /// JavaScript's thread: a `port` network binds its sockets before it
   /// resolves, each bind waiting for the gate's answer (answer the
-  /// `gaterequest`s meanwhile). Resolves to `{ network }` (its handle) or
+  /// `gaterequest`s meanwhile). Writes `{ network }` (its handle) or
   /// `{ error, message }` (an error code and its message: a promise can't
-  /// use the thread's last error; `NOT_CAPABLE` for a refused bind).
+  /// use the thread's last error; `NOT_CAPABLE` for a refused bind) to
+  /// `out` and resolves to its length (sizes as `generateCertificate`).
   #[dodo_bindgen(non_blocking)]
-  fn network_create(&self, options: JsStr) -> JsString {
+  fn network_create(&self, options: JsStr, out: OutBuf, cap: u32) -> i32 {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
       let arg: NetworkArg = parse_json("Deno.webrtc.NetworkOptions", &options)?;
       let options = NetworkOptions::parse(arg)?;
       self.create_network(options)
     }));
-    match result {
-      Ok(Ok(handle)) => JsString(format!("{{\"network\":{handle}}}")),
+    let json = match result {
+      Ok(Ok(handle)) => format!("{{\"network\":{handle}}}"),
       Ok(Err(e)) => error_json(&e),
       Err(_) => {
         error_json(&FfiError::new(error::INTERNAL, "network creation failed"))
       }
-    }
+    };
+    // SAFETY: the generated code pins the array for the call (`buf`).
+    unsafe { buf::put_bounded(&out, cap, json.as_bytes()) }
   }
 
-  /// The network's shared UDP addresses (`ip:port`), a JSON array.
-  fn network_addresses(&self, network: u32) -> JsString {
-    ffi_guard!(self, {
+  /// The network's shared UDP addresses (`ip:port`), a JSON array into
+  /// `out`.
+  fn network_addresses(&self, network: u32, out: OutBuf, cap: u32) -> i32 {
+    ffi_out!(self, out, cap, {
       self
         .thread
         .call(move |state| to_json(&state.network(network)?.addresses()))
     })
   }
 
-  /// The network's ICE-TCP listener addresses, a JSON array.
-  fn network_tcp_addresses(&self, network: u32) -> JsString {
-    ffi_guard!(self, {
+  /// The network's ICE-TCP listener addresses, a JSON array into `out`.
+  fn network_tcp_addresses(&self, network: u32, out: OutBuf, cap: u32) -> i32 {
+    ffi_out!(self, out, cap, {
       self
         .thread
         .call(move |state| to_json(&state.network(network)?.tcp_addresses()))
@@ -818,14 +920,12 @@ struct ErrorJson<'a> {
   message: &'a str,
 }
 
-fn error_json(e: &FfiError) -> JsString {
-  JsString(
-    serde_json::to_string(&ErrorJson {
-      error: e.code,
-      message: &e.message,
-    })
-    .unwrap_or_else(|_| format!("{{\"error\":{}}}", e.code)),
-  )
+fn error_json(e: &FfiError) -> String {
+  serde_json::to_string(&ErrorJson {
+    error: e.code,
+    message: &e.message,
+  })
+  .unwrap_or_else(|_| format!("{{\"error\":{}}}", e.code))
 }
 
 #[cfg(test)]

@@ -8,6 +8,8 @@
 // library protects against a corrupt or mismatched download, not against
 // someone who can replace both. Pin `sha256` in code for more.
 
+import { type RawEngine, readBuildId } from "./engine_abi.ts";
+
 /** The `buildId()` this shim requires (crates/rtci-ffi/Cargo.toml). */
 export const EXPECTED_BUILD_ID = "rtci-ffi/0.1.0";
 
@@ -30,9 +32,8 @@ export interface LibraryOptions {
 
 /** The generated module's exports the shim uses. */
 export interface RtciFfiModule {
-  // deno-lint-ignore no-explicit-any
-  Engine: new (options: string) => any;
-  buildId(): string;
+  Engine: new (options: string) => RawEngine;
+  buildId(out: Uint8Array<ArrayBuffer>, cap: number): number;
 }
 
 export class LibraryError extends Error {
@@ -122,7 +123,7 @@ export async function loadLibrary(
 ): Promise<RtciFfiModule> {
   const { bindings } = await verifyLibrary(options);
   const mod = await import(bindings.href) as RtciFfiModule;
-  const id = mod.buildId();
+  const id = readBuildId((out, cap) => mod.buildId(out, cap));
   if (id !== EXPECTED_BUILD_ID) {
     throw new LibraryError(
       `the library is ${id}, this shim needs ${EXPECTED_BUILD_ID}`,

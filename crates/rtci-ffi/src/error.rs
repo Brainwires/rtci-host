@@ -5,15 +5,14 @@
 //!
 //! dodo-bindgen 2.0 has no `Result` returns and a panic across its
 //! `extern "C"` wrappers aborts the process. So every exported method
-//! returns a number (negative: an error code) or a string (empty: an error)
-//! and keeps the error's code and message in a thread-local the shim reads
-//! right after (`lastErrorCode()` / `lastError()`); a thread-local, so two
-//! threads calling one engine (a worker in a later step) never see each
-//! other's errors.
+//! returns a number (negative: an error code; a result in a buffer returns
+//! its length, see [`crate::buf`]) and keeps the error's code and message in
+//! a thread-local the shim reads right after (`lastErrorCode()` /
+//! `lastError()`); a thread-local, so two threads calling one engine (a
+//! worker) never see each other's errors.
 
 use std::cell::RefCell;
 
-use dodo_bindgen::JsString;
 use rtci_host::ErrorKind;
 
 /// `TypeError`.
@@ -105,9 +104,8 @@ pub fn parse_json<T: serde::de::DeserializeOwned>(
 }
 
 /// A result as JSON for JavaScript.
-pub fn to_json<T: serde::Serialize>(value: &T) -> FfiResult<JsString> {
+pub fn to_json<T: serde::Serialize>(value: &T) -> FfiResult<String> {
   serde_json::to_string(value)
-    .map(JsString)
     .map_err(|e| FfiError::new(INTERNAL, e.to_string()))
 }
 
@@ -139,14 +137,6 @@ impl FfiReturn for i32 {
 impl FfiReturn for f64 {
   fn from_error(e: &FfiError) -> Self {
     f64::from(e.code)
-  }
-}
-
-/// A string result is never empty on success (an SDP, or JSON, `null`
-/// included), so the empty string is the error.
-impl FfiReturn for JsString {
-  fn from_error(_: &FfiError) -> Self {
-    JsString(String::new())
   }
 }
 

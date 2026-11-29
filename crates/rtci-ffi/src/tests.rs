@@ -12,13 +12,14 @@ use std::time::Duration;
 use std::time::Instant;
 
 use bytes::Bytes;
-use dodo_bindgen::JsSlice;
 use dodo_bindgen::JsStr;
-use dodo_bindgen::JsString;
 use rtci_host::ErrorKind;
 use serde_json::Value;
 
 use crate::Engine;
+use crate::buf;
+use crate::buf::InBuf;
+use crate::buf::OutBuf;
 use crate::error;
 use crate::error::FfiError;
 use crate::events::EventQueue;
@@ -26,9 +27,113 @@ use crate::events::Record;
 use crate::events::decode;
 use crate::gate::NOT_ATTACHED;
 
+/// A result as the shim reads it: the string, or `""` on error (the
+/// thread's last error then says which).
+struct JsString(String);
+
+/// Calls `f(out, cap)` with a 16-byte buffer, as the shim does with its
+/// scratch buffer, so most results take the `take_result` path.
+fn text(f: impl FnOnce(OutBuf, u32) -> i32) -> JsString {
+  JsString(
+    buf::call_bytes(16, f)
+      .map(|b| String::from_utf8(b).unwrap())
+      .unwrap_or_default(),
+  )
+}
+
+/// A `nonblocking` call's result (a 4 KiB buffer, as the shim passes).
+fn bounded(f: impl FnOnce(OutBuf, u32) -> i32) -> JsString {
+  let mut out = vec![0u8; 4096];
+  let n = f(OutBuf::of(&mut out), 4096);
+  assert!(n >= 0, "{n}");
+  out.truncate(n as usize);
+  JsString(String::from_utf8(out).unwrap())
+}
+
+fn js_build_id() -> JsString {
+  text(crate::build_id)
+}
+
+/// The calls as the shim makes them (crate::buf's convention).
+trait JsApi {
+  fn engine(&self) -> &Engine;
+  fn js_last_error(&self) -> JsString {
+    text(|o, c| self.engine().last_error(o, c))
+  }
+  /// A whole drain, as the shim does it (`drainSize`, then `drain`); an
+  /// empty batch when nothing is queued.
+  fn js_drain(&self) -> Vec<u8> {
+    let e = self.engine();
+    let size = e.drain_size(0) as usize;
+    if size == 0 {
+      return 0u32.to_le_bytes().to_vec();
+    }
+    let mut out = vec![0u8; size];
+    let n = e.drain(OutBuf::of(&mut out), size as u32);
+    assert_eq!(n as usize, size, "drainSize sized the batch");
+    out
+  }
+  fn js_pc_create_offer(&self, pc: u32, restart: bool) -> JsString {
+    text(|o, c| self.engine().pc_create_offer(pc, restart, o, c))
+  }
+  fn js_pc_create_answer(&self, pc: u32) -> JsString {
+    text(|o, c| self.engine().pc_create_answer(pc, o, c))
+  }
+  fn js_pc_create_data_channel(&self, pc: u32, init: JsStr) -> JsString {
+    text(|o, c| self.engine().pc_create_data_channel(pc, init, o, c))
+  }
+  fn js_pc_descriptions(&self, pc: u32) -> JsString {
+    text(|o, c| self.engine().pc_descriptions(pc, o, c))
+  }
+  fn js_pc_get_stats(
+    &self,
+    pc: u32,
+    key: u32,
+    selected: bool,
+    sender: bool,
+  ) -> JsString {
+    text(|o, c| self.engine().pc_get_stats(pc, key, selected, sender, o, c))
+  }
+  fn js_pc_selected_pair(&self, pc: u32) -> JsString {
+    text(|o, c| self.engine().pc_selected_pair(pc, o, c))
+  }
+  fn js_pc_ice_selected_pair(&self, pc: u32) -> JsString {
+    text(|o, c| self.engine().pc_ice_selected_pair(pc, o, c))
+  }
+  fn js_capabilities(&self, kind: JsStr, sender: bool) -> JsString {
+    text(|o, c| self.engine().capabilities(kind, sender, o, c))
+  }
+  fn js_generate_certificate(&self, alg: JsStr, expires: f64) -> JsString {
+    bounded(|o, c| self.engine().generate_certificate(alg, expires, o, c))
+  }
+  fn js_certificate_to_pem(&self, id: u32) -> JsString {
+    text(|o, c| self.engine().certificate_to_pem(id, o, c))
+  }
+  fn js_certificate_from_pem(&self, pem: JsStr) -> JsString {
+    text(|o, c| self.engine().certificate_from_pem(pem, o, c))
+  }
+  fn js_network_create(&self, options: JsStr) -> JsString {
+    bounded(|o, c| self.engine().network_create(options, o, c))
+  }
+  fn js_network_addresses(&self, network: u32) -> JsString {
+    text(|o, c| self.engine().network_addresses(network, o, c))
+  }
+  fn js_dc_send(&self, pc: u32, ch: u32, text: bool, data: &[u8]) -> f64 {
+    self
+      .engine()
+      .dc_send(pc, ch, text, InBuf::of(data), data.len() as u32)
+  }
+}
+
+impl JsApi for Engine {
+  fn engine(&self) -> &Engine {
+    self
+  }
+}
+
 fn engine() -> Engine {
   let engine = Engine::new(JsStr("{}"));
-  assert!(!engine.is_poisoned(), "{}", engine.last_error().0);
+  assert!(!engine.is_poisoned(), "{}", engine.js_last_error().0);
   engine
 }
 
@@ -47,7 +152,7 @@ fn drain_until(
   let deadline = Instant::now() + timeout;
   while Instant::now() < deadline {
     engine.wait(50);
-    for record in decode(&engine.drain(0).0) {
+    for record in decode(&engine.js_drain()) {
       if done(&record) {
         return true;
       }
@@ -87,9 +192,6 @@ fn guarded_returns_the_code_and_keeps_the_error() {
   assert_eq!(error::last_error(), FfiError::new(-4, "closed"));
   let r: f64 = error::guarded(|| {}, || Err(FfiError::new(-8, "no")));
   assert_eq!(r, -8.0);
-  let r: JsString = error::guarded(|| {}, || Err(FfiError::new(-2, "bad sdp")));
-  assert_eq!(r.0, "");
-  assert_eq!(error::last_error().code, -2);
   let r: i32 = error::guarded(|| {}, || Ok(7));
   assert_eq!(r, 7);
 }
@@ -110,6 +212,147 @@ fn last_error_is_per_thread() {
     .join()
     .unwrap();
   assert_eq!(error::last_error().code, -3);
+}
+
+// --- Buffers (crate::buf) ------------------------------------------------------
+
+#[test]
+fn a_result_that_fits_is_written_in_place() {
+  let mut out = vec![0u8; 64];
+  let n = crate::build_id(OutBuf::of(&mut out), 64);
+  let id = format!("rtci-ffi/{}", env!("CARGO_PKG_VERSION"));
+  assert_eq!(n as usize, id.len());
+  assert_eq!(&out[..id.len()], id.as_bytes());
+}
+
+#[test]
+fn a_result_too_big_waits_for_take_result() {
+  let engine = engine();
+  let id = format!("rtci-ffi/{}", env!("CARGO_PKG_VERSION"));
+  let mut small = vec![0u8; 4];
+  let n = crate::build_id(OutBuf::of(&mut small), 4);
+  assert_eq!(n as usize, id.len(), "the length it needs");
+  assert_eq!(small, [0; 4], "nothing written");
+  // Still too small: the length again, and the result is kept.
+  assert_eq!(engine.take_result(OutBuf::of(&mut small), 4), n);
+  let mut out = vec![0u8; id.len()];
+  assert_eq!(engine.take_result(OutBuf::of(&mut out), n as u32), n);
+  assert_eq!(out, id.as_bytes());
+  // Taken: nothing waits any more.
+  assert_eq!(
+    engine.take_result(OutBuf::of(&mut out), n as u32),
+    error::BAD_RESOURCE
+  );
+}
+
+#[test]
+fn the_result_slot_is_per_thread() {
+  let mut small = vec![0u8; 1];
+  assert!(crate::build_id(OutBuf::of(&mut small), 1) > 1);
+  std::thread::spawn(|| {
+    let engine = engine();
+    let mut out = vec![0u8; 64];
+    assert_eq!(engine.take_result(OutBuf::of(&mut out), 64), -9);
+  })
+  .join()
+  .unwrap();
+  let engine = engine();
+  let mut out = vec![0u8; 64];
+  assert!(engine.take_result(OutBuf::of(&mut out), 64) > 0);
+}
+
+#[test]
+fn an_error_writes_nothing_and_returns_its_code() {
+  let engine = engine();
+  let mut out = vec![7u8; 64];
+  assert_eq!(
+    engine.pc_create_offer(42, false, OutBuf::of(&mut out), 64),
+    error::BAD_RESOURCE
+  );
+  assert_eq!(out, vec![7u8; 64]);
+  assert!(engine.js_last_error().0.contains("42"));
+}
+
+#[test]
+fn a_null_buffer_with_a_length_is_a_type_error() {
+  let engine = engine();
+  assert_eq!(
+    engine.dc_send(1, 0, true, InBuf::null(), 3),
+    f64::from(error::TYPE_ERROR)
+  );
+  // Empty: no bytes to read, so the connection is what's wrong.
+  assert_eq!(
+    engine.dc_send(1, 0, true, InBuf::null(), 0),
+    f64::from(error::BAD_RESOURCE)
+  );
+}
+
+#[test]
+fn a_bounded_result_that_does_not_fit_says_so() {
+  let big = vec![b'x'; 100];
+  let mut out = vec![0u8; 200];
+  let n = unsafe { buf::put_bounded(&OutBuf::of(&mut out), 200, &big) };
+  assert_eq!(n, 100);
+  let mut out = vec![0u8; 90];
+  let n = unsafe { buf::put_bounded(&OutBuf::of(&mut out), 90, &big) };
+  let note: Value = serde_json::from_slice(&out[..n as usize]).unwrap();
+  assert_eq!(note["error"], error::INTERNAL);
+  let mut out = vec![0u8; 8];
+  let n = unsafe { buf::put_bounded(&OutBuf::of(&mut out), 8, &big) };
+  assert_eq!(n, error::INTERNAL);
+}
+
+#[test]
+fn drain_into_takes_whole_records_that_fit() {
+  let queue = EventQueue::new(905);
+  let mut out = vec![0u8; 1024];
+  assert_eq!(queue.batch_size(0), 0);
+  assert_eq!(queue.drain_into(&mut out), 0, "nothing queued");
+  for i in 1..=3 {
+    queue.push(Record::with_payload(
+      i,
+      &(),
+      Bytes::from(vec![i as u8; 100]),
+    ));
+  }
+  // 4 + 3 * 116.
+  assert_eq!(queue.batch_size(0), 352);
+  assert_eq!(queue.batch_size(1), 120, "at least the oldest");
+  assert_eq!(queue.batch_size(4 + 2 * 116), 236);
+  // Too small for the oldest: its size, nothing taken.
+  assert_eq!(queue.drain_into(&mut out[..100]), 120);
+  assert_eq!(queue.len(), 3);
+  // Room for two: two taken, one left.
+  let n = queue.drain_into(&mut out[..300]);
+  assert_eq!(n, 236);
+  let records = decode(&out[..n]);
+  assert_eq!(records.len(), 2);
+  assert_eq!((records[0].handle, records[1].handle), (1, 2));
+  assert_eq!(&records[1].bin[..], &[2u8; 100][..]);
+  assert_eq!(queue.len(), 1);
+  let n = queue.drain_into(&mut out);
+  assert_eq!(decode(&out[..n])[0].handle, 3);
+}
+
+#[test]
+fn drain_into_wakes_like_drain() {
+  let id = 906;
+  let queue = EventQueue::new(id);
+  let _notifier = queue.spawn_notifier().unwrap();
+  queue.set_waker(count_wake);
+  queue.push(Record::end(1));
+  queue.push(Record::end(2));
+  wait_for_wakes(id, 1);
+  let mut out = vec![0u8; 4 + 16];
+  // One record fits: the other wakes JavaScript again.
+  let n = queue.drain_into(&mut out);
+  assert_eq!(decode(&out[..n]).len(), 1);
+  wait_for_wakes(id, 2);
+  assert_eq!(wakes(id), 2);
+  queue.drain_into(&mut out);
+  std::thread::sleep(Duration::from_millis(50));
+  assert_eq!(wakes(id), 2, "a full drain re-arms without a wake");
+  queue.stop();
 }
 
 // --- Event queue -------------------------------------------------------------
@@ -261,7 +504,7 @@ impl Events {
         return None;
       }
       engine.wait(50);
-      for record in decode(&engine.drain(0).0) {
+      for record in decode(&engine.js_drain()) {
         let event = serde_json::from_slice(&record.json).unwrap_or(Value::Null);
         self.0.push((record.handle, event));
       }
@@ -317,13 +560,13 @@ fn set_gate_timeout(engine: &Engine, timeout: Duration) {
 fn answerer(engine: &Engine, events: &mut Events) -> (u32, String) {
   let offerer = engine.pc_create(JsStr(NO_SERVERS));
   let pc = engine.pc_create(JsStr(NO_SERVERS));
-  assert!(offerer > 0 && pc > 0, "{}", engine.last_error().0);
+  assert!(offerer > 0 && pc > 0, "{}", engine.js_last_error().0);
   let (offerer, pc) = (offerer as u32, pc as u32);
-  engine.pc_create_data_channel(
+  engine.js_pc_create_data_channel(
     offerer,
     JsStr(r#"{"label":"x","ordered":true,"protocol":"","negotiated":false}"#),
   );
-  let offer = engine.pc_create_offer(offerer, false).0;
+  let offer = engine.js_pc_create_offer(offerer, false).0;
   let mid = offer
     .lines()
     .find_map(|l| l.strip_prefix("a=mid:"))
@@ -331,7 +574,7 @@ fn answerer(engine: &Engine, events: &mut Events) -> (u32, String) {
     .trim()
     .to_string();
   let op = engine.pc_set_remote_description(pc, JsStr("offer"), JsStr(&offer));
-  assert!(op > 0, "{}", engine.last_error().0);
+  assert!(op > 0, "{}", engine.js_last_error().0);
   let done = events.opdone(engine, pc, op);
   assert_eq!(done.get("error"), None, "{done}");
   (pc, mid)
@@ -353,14 +596,14 @@ fn gate_describes_its_refusals() {
     engine.pc_create(JsStr(NO_SERVERS)),
     error::INVALID_STATE_ERROR
   );
-  assert!(engine.last_error().0.contains("gateAttach"));
+  assert!(engine.js_last_error().0.contains("gateAttach"));
   let refused = json(
     &engine
-      .network_create(JsStr(r#"{"port":0,"bindAddresses":["127.0.0.1"]}"#)),
+      .js_network_create(JsStr(r#"{"port":0,"bindAddresses":["127.0.0.1"]}"#)),
   );
   assert_eq!(refused["error"], error::NOT_CAPABLE, "{refused}");
   assert!(refused["message"].as_str().unwrap().contains(NOT_ATTACHED));
-  assert_eq!(decode(&engine.drain(0).0).len(), 0, "nothing was asked");
+  assert_eq!(decode(&engine.js_drain()).len(), 0, "nothing was asked");
 }
 
 #[test]
@@ -370,7 +613,7 @@ fn gate_request_answered_lets_the_operation_proceed() {
   let mut events = Events::default();
   let (pc, mid) = answerer(&engine, &mut events);
   let op = engine.pc_add_ice_candidate(pc, JsStr(&candidate(&mid)));
-  assert!(op > 0, "{}", engine.last_error().0);
+  assert!(op > 0, "{}", engine.js_last_error().0);
   let request = events.request(&engine, "remoteCandidate");
   assert_eq!(request["dir"], "connect");
   assert_eq!(request["proto"], "udp");
@@ -408,7 +651,7 @@ fn gate_denial_fails_the_operation_with_not_capable() {
   let mut events = Events::default();
   let (pc, mid) = answerer(&engine, &mut events);
   let op = engine.pc_add_ice_candidate(pc, JsStr(&candidate(&mid)));
-  assert!(op > 0, "{}", engine.last_error().0);
+  assert!(op > 0, "{}", engine.js_last_error().0);
   let request = events.request(&engine, "remoteCandidate");
   assert_eq!(
     engine.gate_answer(ticket(&request), false, JsStr("denied")),
@@ -430,7 +673,7 @@ fn an_unanswered_gate_request_times_out_as_a_refusal() {
   let mut events = Events::default();
   let (pc, mid) = answerer(&engine, &mut events);
   let op = engine.pc_add_ice_candidate(pc, JsStr(&candidate(&mid)));
-  assert!(op > 0, "{}", engine.last_error().0);
+  assert!(op > 0, "{}", engine.js_last_error().0);
   let request = events.request(&engine, "remoteCandidate");
   let done = events.opdone(&engine, pc, op);
   assert_eq!(done["error"]["kind"], "NotCapable", "{done}");
@@ -449,7 +692,7 @@ fn network_create_waits_for_the_gate() {
   std::thread::scope(|scope| {
     let created = scope.spawn(|| {
       engine
-        .network_create(JsStr(r#"{"port":0,"bindAddresses":["127.0.0.1"]}"#))
+        .js_network_create(JsStr(r#"{"port":0,"bindAddresses":["127.0.0.1"]}"#))
     });
     let mut events = Events::default();
     let request = events.request(&engine, "bind");
@@ -474,7 +717,7 @@ fn closing_the_engine_refuses_what_is_asked() {
   std::thread::scope(|scope| {
     let created = scope.spawn(|| {
       engine
-        .network_create(JsStr(r#"{"port":0,"bindAddresses":["127.0.0.1"]}"#))
+        .js_network_create(JsStr(r#"{"port":0,"bindAddresses":["127.0.0.1"]}"#))
     });
     let mut events = Events::default();
     events.request(&engine, "bind");
@@ -499,7 +742,7 @@ fn engine_starts_and_stops() {
   let a = engine();
   let b = engine();
   assert_ne!(a.id(), b.id());
-  assert!(crate::build_id().0.starts_with("rtci-ffi/"));
+  assert!(js_build_id().0.starts_with("rtci-ffi/"));
   drop(a);
   drop(b);
 }
@@ -517,7 +760,7 @@ fn bad_arguments_are_type_errors() {
   let engine = engine();
   assert_eq!(engine.pc_create(JsStr("{")), error::TYPE_ERROR);
   assert_eq!(engine.last_error_code(), error::TYPE_ERROR);
-  assert!(engine.last_error().0.contains("RTCConfiguration"));
+  assert!(engine.js_last_error().0.contains("RTCConfiguration"));
   assert_eq!(engine.set_log_level(JsStr("loud")), error::TYPE_ERROR);
   assert_eq!(engine.set_log_level(JsStr("off")), 0);
 }
@@ -525,11 +768,11 @@ fn bad_arguments_are_type_errors() {
 #[test]
 fn unknown_handles_are_bad_resources() {
   let engine = engine();
-  assert_eq!(engine.pc_create_offer(42, false).0, "");
+  assert_eq!(engine.js_pc_create_offer(42, false).0, "");
   assert_eq!(engine.last_error_code(), error::BAD_RESOURCE);
-  assert_eq!(engine.dc_send(42, 0, true, JsSlice(b"x")), -9.0);
+  assert_eq!(engine.js_dc_send(42, 0, true, b"x"), -9.0);
   assert_eq!(engine.dc_id(42, 0), -1);
-  assert_eq!(engine.network_addresses(42).0, "");
+  assert_eq!(engine.js_network_addresses(42).0, "");
   assert_eq!(
     engine.pc_close(42),
     0,
@@ -552,7 +795,7 @@ fn ice_servers_are_asked_when_used() {
   assert!(
     engine.pc_create(JsStr(config)) > 0,
     "{}",
-    engine.last_error().0
+    engine.js_last_error().0
   );
 }
 
@@ -561,9 +804,9 @@ fn connection_offer_channel_and_close() {
   let engine = engine();
   assert_eq!(engine.gate_attach(), 0);
   let pc = engine.pc_create(JsStr(NO_SERVERS));
-  assert!(pc > 0, "{}", engine.last_error().0);
+  assert!(pc > 0, "{}", engine.js_last_error().0);
   let pc = pc as u32;
-  let created = engine.pc_create_data_channel(
+  let created = engine.js_pc_create_data_channel(
     pc,
     JsStr(
       r#"{"label":"chat","ordered":true,"protocol":"","negotiated":false}"#,
@@ -571,20 +814,20 @@ fn connection_offer_channel_and_close() {
   );
   let created = json(&created);
   assert!(created["channel"].is_u64(), "{created}");
-  let offer = engine.pc_create_offer(pc, false);
+  let offer = engine.js_pc_create_offer(pc, false);
   assert!(offer.0.starts_with("v=0"), "{:?}", offer.0);
   assert!(offer.0.contains("m=application"));
-  let descriptions = json(&engine.pc_descriptions(pc));
+  let descriptions = json(&engine.js_pc_descriptions(pc));
   assert_eq!(descriptions["currentLocal"], Value::Null);
-  assert_eq!(json(&engine.pc_ice_selected_pair(pc)), Value::Null);
-  assert_eq!(json(&engine.pc_selected_pair(pc)), Value::Null);
-  assert!(json(&engine.pc_get_stats(pc, 0, false, false)).is_array());
+  assert_eq!(json(&engine.js_pc_ice_selected_pair(pc)), Value::Null);
+  assert_eq!(json(&engine.js_pc_selected_pair(pc)), Value::Null);
+  assert!(json(&engine.js_pc_get_stats(pc, 0, false, false)).is_array());
   assert_eq!(engine.pc_close(pc), 0);
   // The connection's events end with `null`.
   assert!(drain_until(&engine, Duration::from_secs(5), |r| {
     r.handle == pc && r.json == b"null"
   }));
-  assert_eq!(engine.pc_create_offer(pc, false).0, "");
+  assert_eq!(engine.js_pc_create_offer(pc, false).0, "");
   assert_eq!(engine.last_error_code(), error::BAD_RESOURCE);
 }
 
@@ -596,7 +839,7 @@ fn a_panic_on_the_engine_thread_poisons_the_engine() {
   let r: Result<(), FfiError> = engine.thread.call(|_| panic!("engine bug"));
   assert_eq!(r.unwrap_err().code, error::POISONED);
   assert!(engine.is_poisoned());
-  assert_eq!(engine.pc_create_offer(pc, false).0, "");
+  assert_eq!(engine.js_pc_create_offer(pc, false).0, "");
   assert_eq!(engine.last_error_code(), error::POISONED);
   // The connection was closed: its events end.
   assert!(drain_until(&engine, Duration::from_secs(5), |r| {
@@ -613,34 +856,35 @@ fn certificates_round_trip() {
     .unwrap()
     .as_millis() as f64
     + 86_400_000.0;
-  let info = json(&engine.generate_certificate(
+  let info = json(&engine.js_generate_certificate(
     JsStr(r#"{"name":"ECDSA","namedCurve":"P-256"}"#),
     expires,
   ));
   let id = info["id"].as_u64().unwrap() as u32;
   assert!(info["fingerprints"][0]["value"].is_string(), "{info}");
-  let pem = engine.certificate_to_pem(id);
+  let pem = engine.js_certificate_to_pem(id);
   assert!(pem.0.contains("BEGIN"), "{:?}", pem.0);
-  let again = json(&engine.certificate_from_pem(JsStr(&pem.0)));
+  let again = json(&engine.js_certificate_from_pem(JsStr(&pem.0)));
   assert_eq!(again["fingerprints"], info["fingerprints"]);
   let config = format!(
     r#"{{"iceServers":[],"iceTransportPolicy":"all","certificates":[{id}]}}"#
   );
   assert!(engine.pc_create(JsStr(&config)) > 0);
   engine.certificate_drop(id);
-  assert_eq!(engine.certificate_to_pem(id).0, "");
+  assert_eq!(engine.js_certificate_to_pem(id).0, "");
   assert_eq!(engine.last_error_code(), error::INVALID_ACCESS_ERROR);
   assert_eq!(
     engine.pc_create(JsStr(&config)),
     error::INVALID_ACCESS_ERROR
   );
 
-  let refused =
-    json(&engine.generate_certificate(JsStr(r#"{"name":"Ed25519"}"#), expires));
+  let refused = json(
+    &engine.js_generate_certificate(JsStr(r#"{"name":"Ed25519"}"#), expires),
+  );
   assert_eq!(refused["error"], error::NOT_SUPPORTED_ERROR);
   assert!(refused["message"].is_string());
   assert_eq!(
-    engine.certificate_from_pem(JsStr("junk")).0,
+    engine.js_certificate_from_pem(JsStr("junk")).0,
     "",
     "not a certificate"
   );
@@ -650,9 +894,12 @@ fn certificates_round_trip() {
 #[test]
 fn capabilities_as_json() {
   let engine = engine();
-  let audio = json(&engine.capabilities(JsStr("audio"), true));
+  let audio = json(&engine.js_capabilities(JsStr("audio"), true));
   assert!(audio["codecs"].is_array(), "{audio}");
-  assert_eq!(json(&engine.capabilities(JsStr("text"), true)), Value::Null);
+  assert_eq!(
+    json(&engine.js_capabilities(JsStr("text"), true)),
+    Value::Null
+  );
 }
 
 #[test]
@@ -660,11 +907,11 @@ fn a_network_bind_is_refused_without_a_gate() {
   let engine = engine();
   let refused = json(
     &engine
-      .network_create(JsStr(r#"{"port":0,"bindAddresses":["127.0.0.1"]}"#)),
+      .js_network_create(JsStr(r#"{"port":0,"bindAddresses":["127.0.0.1"]}"#)),
   );
   assert_eq!(refused["error"], error::NOT_CAPABLE, "{refused}");
   let bad =
-    json(&engine.network_create(JsStr(r#"{"bindAddresses":["nope"]}"#)));
+    json(&engine.js_network_create(JsStr(r#"{"bindAddresses":["nope"]}"#)));
   assert_eq!(bad["error"], error::TYPE_ERROR, "{bad}");
 }
 
@@ -698,28 +945,28 @@ fn loopback_data_channel() {
   assert_eq!(engine.gate_attach(), 0);
   let a = engine.pc_create(JsStr(NO_SERVERS));
   let b = engine.pc_create(JsStr(NO_SERVERS));
-  assert!(a > 0 && b > 0, "{}", engine.last_error().0);
+  assert!(a > 0 && b > 0, "{}", engine.js_last_error().0);
   let (a, b) = (a as u32, b as u32);
-  let created = json(&engine.pc_create_data_channel(
+  let created = json(&engine.js_pc_create_data_channel(
     a,
     JsStr(r#"{"label":"x","ordered":true,"protocol":"","negotiated":false}"#),
   ));
   let channel = created["channel"].as_u64().unwrap() as u32;
-  let offer = engine.pc_create_offer(a, false);
+  let offer = engine.js_pc_create_offer(a, false);
   assert_eq!(
     engine.pc_set_local_description(a, JsStr("offer"), JsStr(&offer.0)),
     0
   );
   let op = engine.pc_set_remote_description(b, JsStr("offer"), JsStr(&offer.0));
-  assert!(op > 0, "{}", engine.last_error().0);
-  let answer = engine.pc_create_answer(b);
+  assert!(op > 0, "{}", engine.js_last_error().0);
+  let answer = engine.js_pc_create_answer(b);
   assert_eq!(
     engine.pc_set_local_description(b, JsStr("answer"), JsStr(&answer.0)),
     0
   );
   let op =
     engine.pc_set_remote_description(a, JsStr("answer"), JsStr(&answer.0));
-  assert!(op > 0, "{}", engine.last_error().0);
+  assert!(op > 0, "{}", engine.js_last_error().0);
 
   let mut sent = false;
   let received = drain_until(&engine, Duration::from_secs(20), |record| {
@@ -746,8 +993,8 @@ fn loopback_data_channel() {
       }
       Some("dcopen") if record.handle == a && !sent => {
         sent = true;
-        let buffered = engine.dc_send(a, channel, true, JsSlice(b"hello"));
-        assert!(buffered >= 0.0, "{}", engine.last_error().0);
+        let buffered = engine.js_dc_send(a, channel, true, b"hello");
+        assert!(buffered >= 0.0, "{}", engine.js_last_error().0);
         false
       }
       Some("dcmessage") if record.handle == b => {
