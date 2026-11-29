@@ -6,7 +6,7 @@ members = ["crates/rtci-host"]
 [workspace.package]
 authors = ["Brainwires", "the Deno authors"]
 edition = "2024"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 repository = "https://github.com/Brainwires/rtci-host"
 
 # Versions are semver ranges whose floor is what the Denext-Deno fork's
