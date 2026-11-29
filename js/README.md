@@ -226,7 +226,7 @@ were. Over rtci-ffi's asynchronous gate:
 ## Tests
 
 ```sh
-cd js
+cd js   # the tests take js/deno.json's imports (from the root: --config js/deno.json)
 deno task test:unit        # no library needed: fake engine, gate, drain, errors, vendored factories
 deno task check            # type-check
 deno task vendor:check /path/to/fork   # the vendored files match the fork

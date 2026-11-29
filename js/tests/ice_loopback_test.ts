@@ -5,7 +5,7 @@
 // README):
 //
 //   LIB=$PWD/crates/rtci-ffi/bindings/rtci_ffi.$(deno eval -p Deno.build.target).so
-//   deno test --unstable-ffi --allow-ffi=$LIB \
+//   deno test --config js/deno.json --unstable-ffi --allow-ffi=$LIB \
 //     --allow-read=$PWD/crates/rtci-ffi/bindings/,$PWD/crates/rtci-ffi/Cargo.toml \
 //     --allow-net=127.0.0.1 --allow-sys=networkInterfaces --no-prompt \
 //     js/tests/ice_loopback_test.ts

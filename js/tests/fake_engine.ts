@@ -98,6 +98,14 @@ export class FakeEngine {
       Promise.resolve('{"network":40}'),
     ) as Promise<string>;
   }
+  /** No description applied yet (the factories read the four slots). */
+  pcDescriptions(pc: number) {
+    return this.result(
+      "pcDescriptions",
+      [pc],
+      '{"currentLocal":null,"pendingLocal":null,"currentRemote":null,"pendingRemote":null}',
+    ) as string;
+  }
   pcCreate(config: string) {
     return this.result("pcCreate", [config], this.nextHandle++) as number;
   }

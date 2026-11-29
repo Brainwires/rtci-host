@@ -924,9 +924,11 @@ fn transceiver_calls_check_their_arguments() {
   assert_eq!(engine.sender_set_streams(pc, key, JsStr(r#"["s3"]"#)), 0);
   assert_eq!(engine.sender_set_paused(pc, key, true), 0);
   assert_eq!(engine.sender_set_track_codec(pc, key, JsStr("null")), 0);
+  // Stopping every extension stops the mandatory ones too (RFC 8834 5.2):
+  // the engine refuses, as webrtc-extensions says.
   assert_eq!(
     engine.transceiver_set_header_extensions(pc, key, JsStr("[]")),
-    0
+    error::INVALID_MODIFICATION_ERROR
   );
   assert_eq!(engine.receiver_read_rtp(pc, key, true), 0);
   assert_eq!(engine.receiver_read_frames(pc, key, true), 0);

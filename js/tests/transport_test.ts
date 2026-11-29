@@ -354,7 +354,9 @@ Deno.test("transport: media ops pass JSON and bytes, and map results", () => {
   assertEquals(fake.calls.at(-1)![5], 0xffffffff);
   // An error code throws its class.
   fake.results.senderWriteFake = () => fake.fail(-9, "Bad resource ID");
-  assertThrows(() => ops.op_webrtc_sender_write_fake(pc, 3, false), TypeError);
+  // BadResource (-9): Deno.errors.BadResource where the runtime has it.
+  const bad = assertThrows(() => ops.op_webrtc_sender_write_fake(pc, 3, false));
+  assertEquals((bad as Error).name, "BadResource");
   t.dispose();
 });
 
