@@ -4,7 +4,7 @@ resolver = "3"
 members = ["crates/rtci-host"]
 
 [workspace.package]
-authors = ["Brainwires", "the Deno authors"]
+authors = ["the Denext authors"]
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Brainwires/rtci-host"
