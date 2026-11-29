@@ -197,6 +197,19 @@ export interface EngineLike {
     durationMs: number,
   ): number;
   receiverRequestKeyFrame(pc: number, key: number): number;
+  // A standalone RTCIceTransport (its events come on its handle).
+  iceCreate(): number;
+  iceLocalParameters(ice: number): string;
+  iceGather(ice: number, servers: string, relayOnly: boolean): number;
+  iceStart(
+    ice: number,
+    ufrag: string,
+    pwd: string,
+    controlling: boolean,
+  ): number;
+  iceAddRemoteCandidate(ice: number, candidate: string): number;
+  iceSelectedPair(ice: number): string;
+  iceStop(ice: number): number;
   [Symbol.dispose](): void;
 }
 
@@ -318,21 +331,11 @@ export function toJson(value: unknown): string {
   });
 }
 
-/** The ops rtci-ffi doesn't have yet: op name -> the plan step that adds it. */
+/** The ops rtci-ffi doesn't have: op name -> what and the plan step that
+ * adds it (none left; kept for a future op the factories gain first). */
 export const UNSUPPORTED: Readonly<
   Record<string, { what: string; step: string }>
-> = Object.freeze({
-  // RTCIceTransport without a connection (rtci-host's IceTransport has no
-  // rtci-ffi calls yet).
-  ice_add_remote_candidate: { what: "RTCIceTransport", step: "ICE" },
-  ice_create: { what: "RTCIceTransport", step: "ICE" },
-  ice_gather: { what: "RTCIceTransport", step: "ICE" },
-  ice_local_parameters: { what: "RTCIceTransport", step: "ICE" },
-  ice_next_events: { what: "RTCIceTransport", step: "ICE" },
-  ice_selected_pair: { what: "RTCIceTransport", step: "ICE" },
-  ice_start: { what: "RTCIceTransport", step: "ICE" },
-  ice_stop: { what: "RTCIceTransport", step: "ICE" },
-});
+> = Object.freeze({});
 
 export function createFfiTransport(options: FfiTransportOptions) {
   const classes = options.errors ?? defaultErrorClasses();
@@ -649,8 +652,7 @@ export function createFfiTransport(options: FfiTransportOptions) {
     };
   }
 
-  const transport = Object.freeze({
-    __proto__: null,
+  const opsA = {
     ...unsupported,
 
     op_webrtc_capabilities(kind: string, sender: boolean) {
@@ -778,29 +780,74 @@ export function createFfiTransport(options: FfiTransportOptions) {
       return json(getEngine().pcIceSelectedPair(pc));
     },
     op_webrtc_pc_next_events(pc: number): Promise<unknown[] | null> {
-      const state = handles.get(pc);
-      if (state === undefined) return Promise.resolve(null);
-      if (state.queue.length > 0) {
-        const batch = state.queue;
-        state.queue = [];
-        return Promise.resolve(batch);
-      }
-      if (state.ended) {
-        handles.delete(pc);
-        return Promise.resolve(null);
-      }
-      if (state.waiter !== null) return state.waiter.promise;
-      let resolve!: (events: unknown[] | null) => void;
-      const promise = new Promise<unknown[] | null>((r) => {
-        resolve = r;
-      });
-      // Ref'd, as an op promise is, until the factory unrefs it.
-      state.waiter = { promise, resolve, refed: true };
-      tracked.set(promise, { kind: "events", handle: pc });
-      refCount++;
-      updateRef();
-      return promise;
+      return nextEvents(pc);
     },
+
+    // --- RTCIceTransport (standalone) ---------------------------------------
+    op_webrtc_ice_create() {
+      const handle = num(getEngine().iceCreate());
+      handleState(handle);
+      return handle;
+    },
+    op_webrtc_ice_local_parameters(ice: number) {
+      return json(getEngine().iceLocalParameters(ice));
+    },
+    op_webrtc_ice_gather(ice: number, servers: unknown, relayOnly: boolean) {
+      // NotCapable for a refused server, as the built-in op (checkIceServers).
+      checkIceServers({ iceServers: servers });
+      num(getEngine().iceGather(ice, toJson(servers ?? []), relayOnly));
+    },
+    op_webrtc_ice_start(
+      ice: number,
+      ufrag: string,
+      pwd: string,
+      controlling: boolean,
+    ) {
+      num(getEngine().iceStart(ice, ufrag, pwd, controlling));
+    },
+    op_webrtc_ice_add_remote_candidate(ice: number, candidate: string) {
+      num(getEngine().iceAddRemoteCandidate(ice, candidate));
+    },
+    op_webrtc_ice_selected_pair(ice: number) {
+      return json(getEngine().iceSelectedPair(ice));
+    },
+    op_webrtc_ice_stop(ice: number) {
+      if (engine === null) return;
+      num(engine.iceStop(ice));
+    },
+    op_webrtc_ice_next_events(ice: number): Promise<unknown[] | null> {
+      return nextEvents(ice);
+    },
+  };
+
+  /** A connection's or ICE transport's next batch of events (`null` once it
+   * ended), ref'd as an op promise is until the factory unrefs it. */
+  function nextEvents(pc: number): Promise<unknown[] | null> {
+    const state = handles.get(pc);
+    if (state === undefined) return Promise.resolve(null);
+    if (state.queue.length > 0) {
+      const batch = state.queue;
+      state.queue = [];
+      return Promise.resolve(batch);
+    }
+    if (state.ended) {
+      handles.delete(pc);
+      return Promise.resolve(null);
+    }
+    if (state.waiter !== null) return state.waiter.promise;
+    let resolve!: (events: unknown[] | null) => void;
+    const promise = new Promise<unknown[] | null>((r) => {
+      resolve = r;
+    });
+    // Ref'd, as an op promise is, until the factory unrefs it.
+    state.waiter = { promise, resolve, refed: true };
+    tracked.set(promise, { kind: "events", handle: pc });
+    refCount++;
+    updateRef();
+    return promise;
+  }
+
+  const opsB = {
     op_webrtc_pc_selected_pair(pc: number) {
       return json(getEngine().pcSelectedPair(pc));
     },
@@ -957,7 +1004,9 @@ export function createFfiTransport(options: FfiTransportOptions) {
     op_webrtc_set_log_level(level: string) {
       num(getEngine().setLogLevel(level));
     },
-  });
+  };
+
+  const transport = Object.freeze({ __proto__: null, ...opsA, ...opsB });
 
   /** Creates a network: `Engine.networkCreate` resolves to
    * `{"network":handle}` or `{"error":code,"message"}` once its sockets are

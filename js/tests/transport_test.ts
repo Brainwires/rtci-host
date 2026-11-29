@@ -253,15 +253,51 @@ Deno.test("transport: a dropped two-phase rejection is not an unhandled rejectio
   t.dispose();
 });
 
-Deno.test("transport: ops not in rtci-ffi yet throw NotSupportedError", () => {
-  const { t, ops } = setup();
-  for (const name of Object.keys(UNSUPPORTED)) {
-    const e = assertThrows(() =>
-      ops[`op_webrtc_${name}`](1, 2, 3)
-    ) as DOMException;
-    assertInstanceOf(e, DOMException);
-    assertEquals(e.name, "NotSupportedError", name);
-  }
+Deno.test("transport: every op is implemented (UNSUPPORTED is empty)", () => {
+  assertEquals(Object.keys(UNSUPPORTED), []);
+});
+
+Deno.test("transport: a standalone RTCIceTransport's ops and events", async () => {
+  const { fake, waker, t, ops } = setup();
+  // No engine for a stop before anything was made.
+  ops.op_webrtc_ice_stop(1);
+  assertEquals(t.engineStarted, false);
+  fake.results.iceCreate = 9;
+  const ice = ops.op_webrtc_ice_create();
+  assertEquals(ice, 9);
+  fake.results.iceLocalParameters = '["ufrag","password"]';
+  assertEquals(ops.op_webrtc_ice_local_parameters(ice), ["ufrag", "password"]);
+  ops.op_webrtc_ice_gather(ice, [], false);
+  assertEquals(fake.calls.at(-1), ["iceGather", ice, "[]", false]);
+  // A server the permissions refuse: NotCapable before the engine is asked.
+  assertThrows(
+    () =>
+      ops.op_webrtc_ice_gather(ice, [{ urls: ["stun:192.0.2.1:3478"] }], false),
+    Deno.errors.NotCapable,
+  );
+  ops.op_webrtc_ice_start(ice, "u", "p", true);
+  assertEquals(fake.calls.at(-1), ["iceStart", ice, "u", "p", true]);
+  ops.op_webrtc_ice_add_remote_candidate(
+    ice,
+    "candidate:1 1 udp 1 1.2.3.4 5 typ host",
+  );
+  fake.results.iceSelectedPair = "null";
+  assertEquals(ops.op_webrtc_ice_selected_pair(ice), null);
+  // Events on the transport's handle, then its end.
+  const next = ops.op_webrtc_ice_next_events(ice);
+  fake.push(ice, { type: "statechange", state: "checking" });
+  waker.onWake!(7);
+  assertEquals(await next, [{ type: "statechange", state: "checking" }]);
+  ops.op_webrtc_ice_stop(ice);
+  assertEquals(fake.calls.at(-1), ["iceStop", ice]);
+  const end = ops.op_webrtc_ice_next_events(ice);
+  fake.push(ice, null);
+  waker.onWake!(7);
+  assertEquals(await end, null);
+  // An error code throws its class.
+  fake.results.iceStart = () => fake.fail(-4, "The RTCIceTransport is closed");
+  const e = assertThrows(() => ops.op_webrtc_ice_start(ice, "u", "p", true));
+  assertEquals((e as DOMException).name, "InvalidStateError");
   t.dispose();
 });
 

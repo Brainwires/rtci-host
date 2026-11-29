@@ -35,6 +35,10 @@ may break).
   `05_transfer.js` steps, a token with a `MessagePort`), serializes encoded
   frames and certificates the same way, delivers `rtctransform` in a worker,
   and installs the encoded-transform and SFrame globals.
+- A standalone `RTCIceTransport`: `iceCreate`, `iceLocalParameters`,
+  `iceGather`, `iceStart`, `iceAddRemoteCandidate`, `iceSelectedPair`,
+  `iceStop` over rtci-host's `IceTransport`, its events on its handle; the
+  shim implements the `ice_*` ops, so every op the factories call exists.
 - The shim (`js/`) reads results through `engine_abi.ts` and picks how the
   engine wakes it (`wake: "auto"`, the default): the thread-safe callback
   under a bare `--allow-ffi`, polling under a scoped one (a

@@ -29,6 +29,7 @@ use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
 
 use bytes::Bytes;
+use rtci_host::IceTransport;
 use rtci_host::JsEvent;
 use rtci_host::NetIo;
 use rtci_host::Network;
@@ -47,6 +48,8 @@ use crate::gate::FfiGate;
 pub enum Resource {
   Peer(Rc<Peer>),
   Network(Rc<Network>),
+  /// A standalone `RTCIceTransport`.
+  Ice(Rc<IceTransport>),
 }
 
 /// One JavaScript-side handle's part of the engine.
@@ -176,6 +179,41 @@ impl State {
     }
   }
 
+  pub fn ice(&self, handle: u32) -> FfiResult<Rc<IceTransport>> {
+    match self.own(handle) {
+      Some(Resource::Ice(ice)) => Ok(ice.clone()),
+      _ => Err(FfiError::bad_resource("rtcIceTransport", handle)),
+    }
+  }
+
+  /// Removes and stops one of the current sink's ICE transports; unknown
+  /// handles are ignored (as the built-in `op_webrtc_ice_stop`).
+  pub fn stop_ice(&mut self, handle: u32) {
+    if matches!(self.own(handle), Some(Resource::Ice(_)))
+      && let Some((_, Resource::Ice(ice))) = self.resources.remove(&handle)
+    {
+      ice.stop();
+    }
+  }
+
+  /// Delivers an ICE transport's events to the current sink's queue under
+  /// `handle` until it stops, then the end record (`ice_next_events`
+  /// resolves to `null`).
+  pub fn spawn_ice_pump(&self, handle: u32, ice: Rc<IceTransport>) {
+    let Some(events) = self.events() else {
+      ice.stop();
+      return;
+    };
+    tokio::task::spawn_local(async move {
+      while let Some(batch) = ice.next_events().await {
+        for event in batch {
+          events.push(Record::json(handle, &event));
+        }
+      }
+      events.push(Record::end(handle));
+    });
+  }
+
   pub fn network(&self, handle: u32) -> FfiResult<Rc<Network>> {
     match self.own(handle) {
       Some(Resource::Network(network)) => Ok(network.clone()),
@@ -231,6 +269,7 @@ fn close(resource: Resource) {
   match resource {
     Resource::Peer(peer) => peer.close(),
     Resource::Network(network) => network.close(),
+    Resource::Ice(ice) => ice.stop(),
   }
 }
 

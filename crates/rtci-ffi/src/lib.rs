@@ -98,6 +98,8 @@ use rtci_host::CertificateStore;
 use rtci_host::ConfigArg;
 use rtci_host::DataChannelArg;
 use rtci_host::ErrorKind;
+use rtci_host::IceServerArg;
+use rtci_host::IceTransport;
 use rtci_host::KeygenArg;
 use rtci_host::Network;
 use rtci_host::NetworkArg;
@@ -978,6 +980,98 @@ impl Engine {
     ffi_guard!(self, {
       let asked = self.peer_call(pc, move |p| p.request_key_frame(key))?;
       Ok(i32::from(asked))
+    })
+  }
+
+  // --- RTCIceTransport (standalone) ---------------------------------------
+
+  /// `new RTCIceTransport()`: a transport with fresh local parameters,
+  /// gathering nothing until `iceGather`. Its handle, or an error code
+  /// (`INVALID_STATE_ERROR` before `gateAttach()`, as `pcCreate`). Its
+  /// events (`icecandidate`, `gatheringcomplete`, `statechange`,
+  /// `selectedcandidatepairchange`, `rolechange`) come on its handle, `null`
+  /// once it stops.
+  fn ice_create(&self) -> i32 {
+    ffi_guard!(self, {
+      self.call(move |state| {
+        if !state.gate().is_attached() {
+          return Err(invalid_state(
+            "call gateAttach() before creating an RTCIceTransport",
+          ));
+        }
+        let ice = IceTransport::new(state.gate().net_gate(), state.io.clone())?;
+        let handle = state.insert(Resource::Ice(ice.clone()));
+        state.spawn_ice_pump(handle, ice);
+        Ok(handle as i32)
+      })
+    })
+  }
+
+  /// `getLocalParameters()`: `[usernameFragment, password]` as JSON into
+  /// `out`.
+  fn ice_local_parameters(&self, ice: u32, out: OutBuf, cap: u32) -> i32 {
+    ffi_out!(self, out, cap, {
+      self.call(move |state| to_json(&state.ice(ice)?.local_parameters()))
+    })
+  }
+
+  /// `gather(options)`: `servers` is `RTCIceServer[]` as JSON (checked for
+  /// syntax, not used yet, as the built-in op), `relay_only` the `relay`
+  /// gather policy. The binds wait for the gate. 0 or an error code.
+  fn ice_gather(&self, ice: u32, servers: JsStr, relay_only: bool) -> i32 {
+    ffi_guard!(self, {
+      let servers: Vec<IceServerArg> = parse_json("RTCIceServer[]", &servers)?;
+      rtci_host::parse_ice_servers(&servers)?;
+      self.call(move |state| Ok(state.ice(ice)?.gather(relay_only)?))?;
+      Ok(0)
+    })
+  }
+
+  /// `start(remoteParameters, role)`. 0 or an error code.
+  fn ice_start(
+    &self,
+    ice: u32,
+    ufrag: JsStr,
+    pwd: JsStr,
+    controlling: bool,
+  ) -> i32 {
+    let (ufrag, pwd) = (ufrag.to_string(), pwd.to_string());
+    ffi_guard!(self, {
+      self.call(move |state| {
+        Ok(state.ice(ice)?.start(ufrag, pwd, controlling)?)
+      })?;
+      Ok(0)
+    })
+  }
+
+  /// `addRemoteCandidate(candidate)`: the candidate-attribute value (the
+  /// address is asked of the gate before it is used). 0 or an error code.
+  fn ice_add_remote_candidate(&self, ice: u32, candidate: JsStr) -> i32 {
+    let candidate = candidate.to_string();
+    ffi_guard!(self, {
+      self.call(move |state| {
+        Ok(state.ice(ice)?.add_remote_candidate(&candidate)?)
+      })?;
+      Ok(0)
+    })
+  }
+
+  /// `getSelectedCandidatePair()`'s addresses, or `null`, as JSON into
+  /// `out`.
+  fn ice_selected_pair(&self, ice: u32, out: OutBuf, cap: u32) -> i32 {
+    ffi_out!(self, out, cap, {
+      self.call(move |state| to_json(&state.ice(ice)?.selected_pair()))
+    })
+  }
+
+  /// `stop()`: removes and stops the transport (an unknown handle is
+  /// ignored); its events end with a `null` event. 0 or an error code.
+  fn ice_stop(&self, ice: u32) -> i32 {
+    ffi_guard!(self, {
+      self.call(move |state| {
+        state.stop_ice(ice);
+        Ok(0)
+      })
     })
   }
 

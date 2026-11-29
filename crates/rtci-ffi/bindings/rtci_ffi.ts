@@ -80,6 +80,31 @@ export const { symbols } = Deno.dlopen(__dodo_lib, {
     result: "i32",
     nonblocking: true,
   },
+  __dodo_rtci_ffi_Engine_ice_add_remote_candidate: {
+    parameters: ["pointer", "u32", "buffer"],
+    result: "i32",
+  },
+  __dodo_rtci_ffi_Engine_ice_create: { parameters: ["pointer"], result: "i32" },
+  __dodo_rtci_ffi_Engine_ice_gather: {
+    parameters: ["pointer", "u32", "buffer", "bool"],
+    result: "i32",
+  },
+  __dodo_rtci_ffi_Engine_ice_local_parameters: {
+    parameters: ["pointer", "u32", "buffer", "u32"],
+    result: "i32",
+  },
+  __dodo_rtci_ffi_Engine_ice_selected_pair: {
+    parameters: ["pointer", "u32", "buffer", "u32"],
+    result: "i32",
+  },
+  __dodo_rtci_ffi_Engine_ice_start: {
+    parameters: ["pointer", "u32", "buffer", "buffer", "bool"],
+    result: "i32",
+  },
+  __dodo_rtci_ffi_Engine_ice_stop: {
+    parameters: ["pointer", "u32"],
+    result: "i32",
+  },
   __dodo_rtci_ffi_Engine_id: { parameters: ["pointer"], result: "u32" },
   __dodo_rtci_ffi_Engine_is_poisoned: {
     parameters: ["pointer"],
@@ -458,6 +483,79 @@ export class Engine extends RustPrototype<Engine> {
     } finally {
       __dodo_pinned.delete(pinned);
     }
+  }
+  iceAddRemoteCandidate(arg_0: number, arg_1: string): number {
+    using borrow = __dodo_borrow(this);
+    const out = symbols.__dodo_rtci_ffi_Engine_ice_add_remote_candidate(
+      borrow.ptr,
+      arg_0,
+      __dodo_encode_str(arg_1),
+    );
+    return out! as number;
+  }
+  iceCreate(): number {
+    using borrow = __dodo_borrow(this);
+    const out = symbols.__dodo_rtci_ffi_Engine_ice_create(borrow.ptr);
+    return out! as number;
+  }
+  iceGather(arg_0: number, arg_1: string, arg_2: boolean): number {
+    using borrow = __dodo_borrow(this);
+    const out = symbols.__dodo_rtci_ffi_Engine_ice_gather(
+      borrow.ptr,
+      arg_0,
+      __dodo_encode_str(arg_1),
+      arg_2,
+    );
+    return out! as number;
+  }
+  iceLocalParameters(
+    arg_0: number,
+    arg_1: Uint8Array<ArrayBuffer>,
+    arg_2: number,
+  ): number {
+    using borrow = __dodo_borrow(this);
+    const out = symbols.__dodo_rtci_ffi_Engine_ice_local_parameters(
+      borrow.ptr,
+      arg_0,
+      arg_1,
+      arg_2,
+    );
+    return out! as number;
+  }
+  iceSelectedPair(
+    arg_0: number,
+    arg_1: Uint8Array<ArrayBuffer>,
+    arg_2: number,
+  ): number {
+    using borrow = __dodo_borrow(this);
+    const out = symbols.__dodo_rtci_ffi_Engine_ice_selected_pair(
+      borrow.ptr,
+      arg_0,
+      arg_1,
+      arg_2,
+    );
+    return out! as number;
+  }
+  iceStart(
+    arg_0: number,
+    arg_1: string,
+    arg_2: string,
+    arg_3: boolean,
+  ): number {
+    using borrow = __dodo_borrow(this);
+    const out = symbols.__dodo_rtci_ffi_Engine_ice_start(
+      borrow.ptr,
+      arg_0,
+      __dodo_encode_str(arg_1),
+      __dodo_encode_str(arg_2),
+      arg_3,
+    );
+    return out! as number;
+  }
+  iceStop(arg_0: number): number {
+    using borrow = __dodo_borrow(this);
+    const out = symbols.__dodo_rtci_ffi_Engine_ice_stop(borrow.ptr, arg_0);
+    return out! as number;
   }
   id(): number {
     using borrow = __dodo_borrow(this);

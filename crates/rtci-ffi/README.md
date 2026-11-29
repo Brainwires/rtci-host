@@ -82,6 +82,16 @@ boolean returns 1 or 0; results go to `(out, cap)`:
 - `pcGetStats(pc, key, selected, sender, out, cap)` covers the media stats
   (a sender or receiver as the selector).
 
+## RTCIceTransport
+
+`iceCreate()` (a handle; InvalidStateError before `gateAttach()`),
+`iceLocalParameters(ice, out, cap)` (`[ufrag, pwd]`), `iceGather(ice,
+serversJson, relayOnly)`, `iceStart(ice, ufrag, pwd, controlling)`,
+`iceAddRemoteCandidate(ice, candidate)`, `iceSelectedPair(ice, out, cap)`,
+`iceStop(ice)`. Its events (`icecandidate`, `gatheringcomplete`,
+`statechange`, `selectedcandidatepairchange`, `rolechange`) come on its
+handle, `null` after `iceStop`.
+
 ## The permission gate
 
 1. `gateAttach()` (0, or an error code) once the shim can answer. Until then

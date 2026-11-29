@@ -189,7 +189,7 @@ deno run --unstable-ffi \
 
 Data channels, media (with fake capture devices), workers (one engine for
 the process), transferring a channel to a worker, encoded transforms and SFrame
-work; a standalone `RTCIceTransport` throws `NotSupportedError`
+work, and so does a standalone `RTCIceTransport`
 ([`js/README.md`](js/README.md) says what works and lists the differences from
 a built-in WebRTC). Workers load the shim with one line,
 `import "./js/auto.ts";`.

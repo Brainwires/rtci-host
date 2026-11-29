@@ -204,6 +204,27 @@ export interface RawEngine {
     durationMs: number,
   ): number;
   receiverRequestKeyFrame(pc: number, key: number): number;
+  // A standalone RTCIceTransport.
+  iceCreate(): number;
+  iceLocalParameters(
+    ice: number,
+    out: Uint8Array<ArrayBuffer>,
+    cap: number,
+  ): number;
+  iceGather(ice: number, servers: string, relayOnly: boolean): number;
+  iceStart(
+    ice: number,
+    ufrag: string,
+    pwd: string,
+    controlling: boolean,
+  ): number;
+  iceAddRemoteCandidate(ice: number, candidate: string): number;
+  iceSelectedPair(
+    ice: number,
+    out: Uint8Array<ArrayBuffer>,
+    cap: number,
+  ): number;
+  iceStop(ice: number): number;
   [Symbol.dispose](): void;
 }
 
@@ -421,6 +442,17 @@ export function adaptEngine(raw: RawEngine): EngineLike {
     senderSendDtmf: (pc, key, event, durationMs) =>
       raw.senderSendDtmf(pc, key, event, durationMs),
     receiverRequestKeyFrame: (pc, key) => raw.receiverRequestKeyFrame(pc, key),
+    iceCreate: () => raw.iceCreate(),
+    iceLocalParameters: (ice) =>
+      text((o, c) => raw.iceLocalParameters(ice, o, c)),
+    iceGather: (ice, servers, relayOnly) =>
+      raw.iceGather(ice, servers, relayOnly),
+    iceStart: (ice, ufrag, pwd, controlling) =>
+      raw.iceStart(ice, ufrag, pwd, controlling),
+    iceAddRemoteCandidate: (ice, candidate) =>
+      raw.iceAddRemoteCandidate(ice, candidate),
+    iceSelectedPair: (ice) => text((o, c) => raw.iceSelectedPair(ice, o, c)),
+    iceStop: (ice) => raw.iceStop(ice),
     [Symbol.dispose]: () => raw[Symbol.dispose](),
   };
 }

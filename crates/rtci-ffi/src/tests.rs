@@ -130,6 +130,12 @@ trait JsApi {
   fn js_receiver_sources(&self, pc: u32, key: u32) -> JsString {
     text(|o, c| self.engine().receiver_sources(pc, key, false, o, c))
   }
+  fn js_ice_local_parameters(&self, ice: u32) -> JsString {
+    text(|o, c| self.engine().ice_local_parameters(ice, o, c))
+  }
+  fn js_ice_selected_pair(&self, ice: u32) -> JsString {
+    text(|o, c| self.engine().ice_selected_pair(ice, o, c))
+  }
   fn js_dc_send(&self, pc: u32, ch: u32, text: bool, data: &[u8]) -> f64 {
     self
       .engine()
@@ -1022,6 +1028,67 @@ fn json_and_bytes_frames_a_payload() {
   assert_eq!(&out[..4], &13u32.to_le_bytes());
   assert_eq!(&out[4..17], br#"{"data":null}"#);
   assert_eq!(&out[17..], b"\x01\x02");
+}
+
+// --- RTCIceTransport (no socket: the gate refuses) ---------------------------
+
+#[test]
+fn ice_transports_need_the_gate_and_have_local_parameters() {
+  let engine = engine();
+  assert_eq!(engine.ice_create(), error::INVALID_STATE_ERROR);
+  assert_eq!(engine.gate_attach(), 0);
+  let ice = engine.ice_create();
+  assert!(ice > 0, "{}", engine.js_last_error().0);
+  let ice = ice as u32;
+  let params = json(&engine.js_ice_local_parameters(ice));
+  let params = params.as_array().unwrap();
+  assert_eq!(params.len(), 2);
+  // RFC 8445 5.3: at least 4 ufrag and 22 password characters.
+  assert!(params[0].as_str().unwrap().len() >= 4, "{params:?}");
+  assert!(params[1].as_str().unwrap().len() >= 22, "{params:?}");
+  assert_eq!(json(&engine.js_ice_selected_pair(ice)), Value::Null);
+  assert_eq!(
+    engine.ice_start(ice, JsStr("abcd"), JsStr("0123456789012345678901"), true),
+    0,
+    "{}",
+    engine.js_last_error().0
+  );
+  // A malformed candidate, a malformed server list.
+  assert!(engine.ice_add_remote_candidate(ice, JsStr("nonsense")) < 0);
+  assert_eq!(engine.ice_gather(ice, JsStr("{"), false), error::TYPE_ERROR);
+  assert_eq!(
+    engine.ice_gather(ice, JsStr(r#"[{"urls":["http://x"]}]"#), false),
+    error::SYNTAX_ERROR
+  );
+  // Stopped: its events end, and it is gone.
+  assert_eq!(engine.ice_stop(ice), 0);
+  assert!(drain_until(&engine, Duration::from_secs(5), |r| {
+    r.handle == ice && r.json == b"null"
+  }));
+  assert_eq!(engine.ice_start(ice, JsStr("a"), JsStr("b"), true), -9);
+  assert_eq!(engine.ice_stop(ice), 0, "unknown: ignored");
+}
+
+#[test]
+fn ice_gather_asks_the_gate_before_binding() {
+  let engine = engine();
+  assert_eq!(engine.gate_attach(), 0);
+  let ice = engine.ice_create() as u32;
+  assert_eq!(engine.ice_gather(ice, JsStr("[]"), false), 0);
+  // The first question (the interface list, or a bind): refused, so
+  // nothing is bound.
+  let mut events = Events::default();
+  let (_, request) = events
+    .next(&engine, Duration::from_secs(5), |h, e| {
+      h == 0 && e["type"] == "gaterequest"
+    })
+    .expect("a gaterequest for gathering");
+  assert!(
+    request["kind"] == "interfaces" || request["kind"] == "bind",
+    "{request}"
+  );
+  assert_eq!(engine.gate_answer(ticket(&request), false, JsStr("")), 0);
+  assert_eq!(engine.ice_stop(ice), 0);
 }
 
 // --- Shared engine: one thread, a sink per handle -----------------------------

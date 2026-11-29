@@ -75,14 +75,11 @@ transforms (B4, below): every op but a standalone `RTCIceTransport`'s.
 | `receiver_read_rtp`, `receiver_read_frames`, `receiver_transform`                                                                                                                                                                           | `Engine.receiver*`; the packets and frames arrive as `rtp` / `mediaframe` / `encodedframe` events with their bytes                                                                                                       |
 | `fake_media_devices` + `navigator.mediaDevices`                                                                                                                                                                                             | the fake capture devices (`DENO_FAKE_MEDIA_DEVICES=1`, read by the library); `MediaDevices`, `MediaDeviceInfo`, `InputDeviceInfo`, `OverconstrainedError` on the window's global                                         |
 
-## What doesn't yet (NotSupportedError)
+## What doesn't
 
-Each throws a `DOMException` `NotSupportedError` naming its step:
-
-- **A standalone `RTCIceTransport`:** `ice_add_remote_candidate`, `ice_create`,
-  `ice_gather`, `ice_local_parameters`, `ice_next_events`, `ice_selected_pair`,
-  `ice_start`, `ice_stop` (rtci-host's `IceTransport` has no rtci-ffi calls
-  yet). A connection's own ICE transport works.
+Every op the vendored factories call is implemented (`UNSUPPORTED` is empty).
+`Deno.webrtc.createNetwork()` still throws `NotSupportedError` until the shared
+factory awaits it (below).
 
 ## Workers, transferred channels, encoded transforms
 
@@ -252,6 +249,11 @@ DENO_FAKE_MEDIA_DEVICES=1 deno test --unstable-ffi --allow-ffi=$LIB \
   --allow-read=$PWD/../crates/rtci-ffi/bindings/,$PWD/../crates/rtci-ffi/Cargo.toml \
   --allow-net=127.0.0.1 --allow-sys=networkInterfaces --no-prompt \
   tests/media_loopback_test.ts
+# a standalone RTCIceTransport pair:
+deno test --unstable-ffi --allow-ffi=$LIB \
+  --allow-read=$PWD/../crates/rtci-ffi/bindings/,$PWD/../crates/rtci-ffi/Cargo.toml \
+  --allow-net=127.0.0.1 --allow-sys=networkInterfaces --no-prompt \
+  tests/ice_loopback_test.ts
 # workers: a transferred channel, a worker's own connections, a transform:
 DENO_FAKE_MEDIA_DEVICES=1 deno test --unstable-ffi --allow-ffi=$LIB \
   --allow-read=$PWD/../crates/rtci-ffi/bindings/,$PWD/../crates/rtci-ffi/Cargo.toml,$PWD \
