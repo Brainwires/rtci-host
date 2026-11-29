@@ -647,6 +647,38 @@ fn ice_server_urls() {
     IceServerSpec::parse("turn:turn.example.org", Some(&long[1..]), Some("p"))
       .is_ok()
   );
+  // RFC 8265 OpaqueString (W3C webrtc-pc 4.4.1.5, rtci 0.3): a control or
+  // default-ignorable code point (U+00AD SOFT HYPHEN) in the username or the
+  // credential is an InvalidAccessError; other Unicode is taken.
+  for (username, credential) in [
+    ("u", "p\u{ad}w"),
+    ("u\u{ad}", "p"),
+    ("u", "p\u{7}"),
+    ("u\n", "p"),
+  ] {
+    assert!(
+      matches!(
+        IceServerSpec::parse(
+          "turn:turn.example.org",
+          Some(username),
+          Some(credential)
+        ),
+        Err(Error {
+          kind: ErrorKind::InvalidAccess,
+          ..
+        })
+      ),
+      "{username:?} {credential:?}"
+    );
+  }
+  assert!(
+    IceServerSpec::parse(
+      "turn:turn.example.org",
+      Some("\u{30de}\u{30c8}\u{30ea}\u{30c3}\u{30af}\u{30b9}"),
+      Some("Jack of \u{2666}s")
+    )
+    .is_ok()
+  );
   let tcp = IceServerSpec::parse(
     "turn:turn.example.org?transport=tcp",
     Some("u"),

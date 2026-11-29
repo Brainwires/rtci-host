@@ -259,6 +259,26 @@ impl IceServerSpec {
           ));
         }
       }
+      // W3C webrtc-pc 4.4.1.5: a username or credential that fails RFC 8489
+      // section 14.3 / RFC 8265 section 4.1 (the OpaqueString profile: no
+      // control, default-ignorable or unassigned code point) is an
+      // InvalidAccessError now, not a TURN key that can't be derived later.
+      // rtci 0.3 checks its own configuration so; this host gathers from
+      // the servers itself, so it checks them here. An empty username stays
+      // as it was taken.
+      let opaque = |value: &str| {
+        value.is_empty() || rtci::stun::opaque::opaque_string(value).is_ok()
+      };
+      if !opaque(username.unwrap_or_default())
+        || !opaque(credential.unwrap_or_default())
+      {
+        return Err(Error::new(
+          ErrorKind::InvalidAccess,
+          format!(
+            "TURN server '{url}': the username or credential is not an RFC 8265 OpaqueString"
+          ),
+        ));
+      }
     }
     let transport = match (parsed.scheme, parsed.proto) {
       (SchemeType::Turns | SchemeType::Stuns, _) => ServerTransport::Tls,
