@@ -3151,8 +3151,11 @@ mod rtp_mtu_tests {
     assert_eq!(rtp_mtu(None, 18), RTP_MTU - 18);
     // A path larger than the default changes nothing.
     assert_eq!(rtp_mtu(Some(1452), 18), RTP_MTU - 18);
-    // IPv6's minimum (1280 less IPv6 and UDP: 1232-byte datagrams).
-    assert_eq!(rtp_mtu(Some(1232), 18), 1232 - SRTP_MAX_OVERHEAD - 18);
+    // IPv6's minimum (1280 less IPv6 and UDP: 1232-byte datagrams) still
+    // carries the default once SRTP has its tag (1216 >= 1200).
+    assert_eq!(rtp_mtu(Some(1232), 18), RTP_MTU - 18);
+    // A path just under the default plus the tag cuts below it.
+    assert_eq!(rtp_mtu(Some(1200), 18), 1200 - SRTP_MAX_OVERHEAD - 18);
     // IPv4's minimum (576 less IPv4 and UDP).
     assert_eq!(rtp_mtu(Some(548), 18), 548 - SRTP_MAX_OVERHEAD - 18);
     // Never below the floor.
