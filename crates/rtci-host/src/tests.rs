@@ -1898,106 +1898,13 @@ fn offer_with_only(sdp: &str, keep: &[&str]) -> String {
   out
 }
 
-// DENEXT.md item 565, the WebKit case: an offer with VP8 alone, which the
-// peer later leaves for VP9 (payload type 98) if our answer listed it. The
-// engine's answer appended VP9 (and its RTX) and PCMU, which its receiver
-// would drop as not negotiated; the answer as signalled lists only what the
-// offer had, so the peer can never switch to them.
-#[test]
-fn answer_lists_only_the_offered_formats() {
-  let offer = "v=0\r\n\
-o=- 1 2 IN IP4 127.0.0.1\r\n\
-s=-\r\n\
-t=0 0\r\n\
-a=group:BUNDLE 0 1 2\r\n\
-m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n\
-a=mid:0\r\n\
-a=rtpmap:111 opus/48000/2\r\n\
-a=fmtp:111 minptime=10;useinbandfec=1\r\n\
-m=video 9 UDP/TLS/RTP/SAVPF 96 97\r\n\
-a=mid:1\r\n\
-a=rtpmap:96 VP8/90000\r\n\
-a=rtcp-fb:96 nack\r\n\
-a=rtpmap:97 rtx/90000\r\n\
-a=fmtp:97 apt=96\r\n\
-m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n\
-a=mid:2\r\n\
-a=sctp-port:5000\r\n";
-  let answer = "v=0\r\n\
-o=- 3 2 IN IP4 127.0.0.1\r\n\
-s=-\r\n\
-t=0 0\r\n\
-a=group:BUNDLE 0 1 2\r\n\
-m=audio 9 UDP/TLS/RTP/SAVPF 111 0\r\n\
-a=mid:0\r\n\
-a=rtpmap:111 opus/48000/2\r\n\
-a=fmtp:111 minptime=10;useinbandfec=1\r\n\
-a=rtpmap:0 PCMU/8000\r\n\
-m=video 9 UDP/TLS/RTP/SAVPF 96 97 98 99\r\n\
-a=mid:1\r\n\
-a=rtpmap:96 VP8/90000\r\n\
-a=rtcp-fb:96 nack\r\n\
-a=rtcp-fb:* ack ccfb\r\n\
-a=rtpmap:97 rtx/90000\r\n\
-a=fmtp:97 apt=96\r\n\
-a=rtpmap:98 VP9/90000\r\n\
-a=fmtp:98 profile-id=0\r\n\
-a=rtcp-fb:98 nack pli\r\n\
-a=rtpmap:99 rtx/90000\r\n\
-a=fmtp:99 apt=98\r\n\
-m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n\
-a=mid:2\r\n\
-a=sctp-port:5000\r\n";
-  let filtered = crate::peer::answer_with_offered_formats(answer, offer);
-  let expected = "v=0\r\n\
-o=- 3 2 IN IP4 127.0.0.1\r\n\
-s=-\r\n\
-t=0 0\r\n\
-a=group:BUNDLE 0 1 2\r\n\
-m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n\
-a=mid:0\r\n\
-a=rtpmap:111 opus/48000/2\r\n\
-a=fmtp:111 minptime=10;useinbandfec=1\r\n\
-m=video 9 UDP/TLS/RTP/SAVPF 96 97\r\n\
-a=mid:1\r\n\
-a=rtpmap:96 VP8/90000\r\n\
-a=rtcp-fb:96 nack\r\n\
-a=rtcp-fb:* ack ccfb\r\n\
-a=rtpmap:97 rtx/90000\r\n\
-a=fmtp:97 apt=96\r\n\
-m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n\
-a=mid:2\r\n\
-a=sctp-port:5000\r\n";
-  assert_eq!(filtered, expected);
-  // Nothing to drop: the answer is returned as it is.
-  assert_eq!(
-    crate::peer::answer_with_offered_formats(expected, offer),
-    expected
-  );
-  // An RTX format the offer listed whose primary it did not goes too.
-  let offer_rtx_only = offer.replace(
-    "m=video 9 UDP/TLS/RTP/SAVPF 96 97\r\n",
-    "m=video 9 UDP/TLS/RTP/SAVPF 96 97 99\r\n",
-  );
-  assert_eq!(
-    section_formats(&crate::peer::answer_with_offered_formats(
-      answer,
-      &offer_rtx_only
-    ))[1],
-    vec!["96", "97"]
-  );
-  // A section count that does not match the offer's: left as it is.
-  let fewer = offer.split("m=application").next().unwrap();
-  assert_eq!(
-    crate::peer::answer_with_offered_formats(answer, fewer),
-    answer
-  );
-}
-
 // DENEXT.md item 565 end to end: a VP8-only, Opus-only offer gets an answer,
 // a local description and receiver parameters with those formats (and VP8's
-// RTX) alone; the engine applies the answer handed out, and a later offer
-// from the answerer is not filtered.
+// RTX) alone, and a later offer from the answerer lists every format. Since
+// rtci 0.3 this is the engine's own answer (`with_answer_offered_formats_only`
+// is on by default), no longer this crate's rewrite of it; the case is the
+// WebKit one: a peer whose VP8-only offer got VP9 in the answer switched to
+// it mid-call.
 #[tokio::test]
 async fn answer_to_a_narrow_offer_lists_only_its_formats() {
   let a = new_peer();
