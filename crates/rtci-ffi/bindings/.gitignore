@@ -1,0 +1,4 @@
+# The libraries dodo-bindgen copies beside the module (built per target, shipped as release assets).
+*.dylib
+*.so
+*.dll
