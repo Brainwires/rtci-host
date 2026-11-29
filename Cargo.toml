@@ -1,0 +1,31 @@
+[workspace]
+resolver = "3"
+# `crates/rtci-ffi` (the dodo-bindgen cdylib) joins later.
+members = ["crates/rtci-host"]
+
+[workspace.package]
+authors = ["Brainwires", "the Deno authors"]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Brainwires/rtci-host"
+
+# Versions are semver ranges whose floor is what the Denext-Deno fork's
+# Cargo.lock resolves (train/denext34), so the crate builds against that
+# lockfile unchanged.
+[workspace.dependencies]
+aws-lc-rs = "1.18.2"
+bytes = "1.12.1"
+deno_unsync = { version = "0.4.4", default-features = false, features = ["tokio"] }
+libc = "0.2.191"
+log = "0.4.33"
+netif = "0.1.6"
+quinn-udp = { version = "0.5.16", default-features = false }
+rtci = { version = "0.2.1", default-features = false, features = ["crypto-aws-lc-rs"] }
+rustls = { version = "0.23.46", default-features = false, features = ["logging", "std", "tls12", "aws_lc_rs"] }
+rustls-tokio-stream = "0.8.0"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.140"
+socket2 = { version = "0.5.5", features = ["all"] }
+tokio = { version = "1.53.3", features = ["rt", "net", "time", "sync", "io-util", "macros"] }
+tokio-util = "0.7.16"
+windows-sys = "0.59.0"

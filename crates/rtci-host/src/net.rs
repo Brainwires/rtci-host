@@ -47,9 +47,9 @@ use std::rc::Rc;
 use std::rc::Weak;
 use std::time::Duration;
 
+use crate::rt::Cancel;
+use crate::rt::OrCancel;
 use bytes::BytesMut;
-use deno_core::CancelFuture;
-use deno_core::CancelHandle;
 use rtci::shared::tcp_framing::TcpFrameDecoder;
 use serde::Deserialize;
 use tokio::io::AsyncReadExt;
@@ -57,10 +57,17 @@ use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 use tokio::net::UdpSocket;
 
-use crate::WebRtcError;
 use crate::ecn::EcnUdpSocket;
+use crate::error::Error;
+use crate::error::ErrorKind;
+use crate::gate::GateExt;
+use crate::gate::NetGate;
+use crate::gate::Proto;
+use crate::gate::Reach;
+use crate::gate::ReachKind;
+use crate::net_io::NetIo;
+use crate::net_io::UdpOpts;
 use crate::peer::Datagram;
-use crate::peer::NetGuard;
 use crate::peer::Peer;
 use crate::peer::Via;
 
@@ -157,14 +164,17 @@ pub enum MdnsMode {
   Gather,
 }
 
-fn parse_ip(s: &str, what: &str) -> Result<IpAddr, WebRtcError> {
+fn parse_ip(s: &str, what: &str) -> Result<IpAddr, Error> {
   s.trim_matches(['[', ']']).parse().map_err(|_| {
-    WebRtcError::Type(format!("'{s}' is not an IP address ({what})"))
+    Error::new(
+      ErrorKind::Type,
+      format!("'{s}' is not an IP address ({what})"),
+    )
   })
 }
 
 impl NetworkOptions {
-  pub fn parse(arg: NetworkArg) -> Result<Self, WebRtcError> {
+  pub fn parse(arg: NetworkArg) -> Result<Self, Error> {
     let bind_addresses = match arg.bind_addresses {
       Some(list) => Some(
         list
@@ -188,7 +198,8 @@ impl NetworkOptions {
     if public_addresses.len() > 1
       && public_addresses.iter().any(|p| p.private.is_none())
     {
-      return Err(WebRtcError::Type(
+      return Err(Error::new(
+        ErrorKind::Type,
         "With several publicAddresses, each must be 'public/private'"
           .to_string(),
       ));
@@ -276,7 +287,7 @@ pub struct Network {
   by_ufrag: RefCell<HashMap<String, Weak<Peer>>>,
   by_remote: RefCell<HashMap<SocketAddr, Weak<Peer>>>,
   by_transaction: RefCell<HashMap<[u8; 12], Weak<Peer>>>,
-  cancel: Rc<CancelHandle>,
+  cancel: Cancel,
   closed: Cell<bool>,
 }
 
@@ -312,22 +323,27 @@ pub(crate) fn stun_info(
 }
 
 impl Network {
-  /// Binds a `port` network's sockets now, so a taken port or a refused
-  /// permission is `createNetwork`'s error.
+  /// Binds a `port` network's sockets now (through `io`), so a taken port
+  /// or a refused permission is `createNetwork`'s error.
   pub fn new(
     options: NetworkOptions,
-    guard: &dyn NetGuard,
-  ) -> Result<Rc<Self>, WebRtcError> {
-    let cancel = CancelHandle::new_rc();
+    guard: &dyn NetGate,
+    io: &dyn NetIo,
+  ) -> Result<Rc<Self>, Error> {
+    let cancel = Cancel::new();
     let mut shared = Vec::new();
     if let Some(port) = options.port {
-      for (bind, hosts) in bind_plan(&options, guard)?.0 {
-        let socket = crate::peer::bind_udp(SocketAddr::new(bind, port))
-          .map_err(|e| {
-            WebRtcError::Operation(format!(
-              "Could not bind UDP {}: {e}",
-              SocketAddr::new(bind, port)
-            ))
+      for (bind, hosts) in bind_plan(&options, guard, Proto::Udp)?.0 {
+        let addr = SocketAddr::new(bind, port);
+        let socket =
+          io.bind_udp(addr, UdpOpts::for_addr(addr)).map_err(|e| {
+            Error::new(
+              ErrorKind::Operation,
+              format!(
+                "Could not bind UDP {}: {e}",
+                SocketAddr::new(bind, port)
+              ),
+            )
           })?;
         let bound = socket.local_addr().map_err(crate::peer::rtc_err)?;
         shared.push(SharedEndpoint {
@@ -339,10 +355,13 @@ impl Network {
     }
     let mut listeners = Vec::new();
     if let Some(port) = options.tcp_port {
-      for (bind, hosts) in bind_plan(&options, guard)?.0 {
+      for (bind, hosts) in bind_plan(&options, guard, Proto::Tcp)?.0 {
         let addr = SocketAddr::new(bind, port);
-        let listener = bind_tcp(addr).map_err(|e| {
-          WebRtcError::Operation(format!("Could not listen on TCP {addr}: {e}"))
+        let listener = io.bind_tcp(addr).map_err(|e| {
+          Error::new(
+            ErrorKind::Operation,
+            format!("Could not listen on TCP {addr}: {e}"),
+          )
         })?;
         let bound = listener.local_addr().map_err(crate::peer::rtc_err)?;
         listeners.push((listener, TcpEndpoint { bound, hosts }));
@@ -484,7 +503,7 @@ fn spawn_shared_reader(network: Weak<Network>, endpoint: SharedEndpoint) {
   let Some(cancel) = network.upgrade().map(|n| n.cancel.clone()) else {
     return;
   };
-  deno_core::unsync::spawn(
+  crate::rt::spawn(
     async move {
       let mut buf = vec![0u8; 9216];
       loop {
@@ -517,48 +536,11 @@ fn spawn_shared_reader(network: Weak<Network>, endpoint: SharedEndpoint) {
   );
 }
 
-/// Binds a TCP listener (an IPv6 one IPv6-only, so the two families stay
-/// apart).
-pub(crate) fn bind_tcp(addr: SocketAddr) -> std::io::Result<TcpListener> {
-  // denext: under a kernel sandbox the listener is one bound before the
-  // process confined itself, or the broker's to bind
-  if let Some(listener) =
-    deno_net_route::tcp_listener(&deno_net_route::TcpBind {
-      addr,
-      host: None,
-      reuse_port: false,
-      backlog: 128,
-      ipv6_only: addr.is_ipv6().then_some(true),
-    })
-  {
-    return TcpListener::from_std(listener?);
-  }
-  let domain = if addr.is_ipv4() {
-    socket2::Domain::IPV4
-  } else {
-    socket2::Domain::IPV6
-  };
-  let socket = socket2::Socket::new(
-    domain,
-    socket2::Type::STREAM,
-    Some(socket2::Protocol::TCP),
-  )?;
-  if addr.is_ipv6() {
-    socket.set_only_v6(true)?;
-  }
-  #[cfg(not(windows))]
-  socket.set_reuse_address(true)?;
-  socket.set_nonblocking(true)?;
-  socket.bind(&addr.into())?;
-  socket.listen(128)?;
-  TcpListener::from_std(socket.into())
-}
-
 fn spawn_tcp_acceptor(network: Weak<Network>, listener: TcpListener) {
   let Some(cancel) = network.upgrade().map(|n| n.cancel.clone()) else {
     return;
   };
-  deno_core::unsync::spawn(
+  crate::rt::spawn(
     async move {
       loop {
         let (stream, from) = match listener.accept().await {
@@ -577,7 +559,7 @@ fn spawn_tcp_acceptor(network: Weak<Network>, listener: TcpListener) {
         }
         net.pending_tcp.set(net.pending_tcp.get() + 1);
         let weak = network.clone();
-        deno_core::unsync::spawn(
+        crate::rt::spawn(
           async move {
             let routed = tokio::time::timeout(
               TCP_FIRST_FRAME_TIMEOUT,
@@ -646,8 +628,11 @@ pub type BindPlan = (Vec<(IpAddr, Vec<IpAddr>)>, Vec<String>);
 /// `127.0.0.1`; `DENO_WEBRTC_LOOPBACK_ONLY=1` always `127.0.0.1`.
 pub fn bind_plan(
   options: &NetworkOptions,
-  guard: &dyn NetGuard,
-) -> Result<BindPlan, WebRtcError> {
+  guard: &dyn NetGate,
+  proto: Proto,
+) -> Result<BindPlan, Error> {
+  let listen =
+    |ip: IpAddr| guard.check(&Reach::bind(ReachKind::Bind, proto, ip));
   let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
   let mut notes = Vec::new();
   let mut plan: Vec<(IpAddr, Vec<IpAddr>)> = Vec::new();
@@ -656,7 +641,7 @@ pub fn bind_plan(
     return Ok((plan, notes));
   }
   let interfaces = |notes: &mut Vec<String>| -> Option<Vec<IpAddr>> {
-    match guard.interfaces() {
+    match guard.check_interfaces() {
       Ok(()) => Some(crate::peer::interface_addresses(
         options.interfaces.as_deref(),
       )),
@@ -673,9 +658,9 @@ pub fn bind_plan(
     Some(binds) => {
       let mut ifaces: Option<Option<Vec<IpAddr>>> = None;
       for bind in binds {
-        if let Err(message) = guard.listen(bind) {
+        if let Err(message) = listen(bind) {
           if options.port.is_some() {
-            return Err(WebRtcError::Permission(message));
+            return Err(Error::new(ErrorKind::NotCapable, message));
           }
           notes.push(message);
           continue;
@@ -708,7 +693,7 @@ pub fn bind_plan(
         let v6: Vec<IpAddr> =
           ifaces.iter().copied().filter(IpAddr::is_ipv6).collect();
         let any4 = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
-        match guard.listen(any4) {
+        match listen(any4) {
           Ok(()) => plan.push((any4, v4)),
           Err(message) => {
             notes.push(format!(
@@ -718,7 +703,7 @@ pub fn bind_plan(
           }
         }
         let any6 = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
-        if !v6.is_empty() && guard.listen(any6).is_ok() {
+        if !v6.is_empty() && listen(any6).is_ok() {
           plan.push((any6, v6));
         }
       }
@@ -729,10 +714,10 @@ pub fn bind_plan(
   let mut checked = Vec::new();
   for (bind, hosts) in plan {
     if !bind.is_unspecified()
-      && let Err(message) = guard.listen(bind)
+      && let Err(message) = listen(bind)
     {
       if options.port.is_some() {
-        return Err(WebRtcError::Permission(message));
+        return Err(Error::new(ErrorKind::NotCapable, message));
       }
       notes.push(message);
       continue;
@@ -745,6 +730,7 @@ pub fn bind_plan(
 /// Binds a UDP socket on `ip` with a port from `range` (tried from a random
 /// start, so concurrent connections spread over it).
 pub fn bind_in_range(
+  io: &dyn NetIo,
   ip: IpAddr,
   range: (u16, u16),
 ) -> std::io::Result<UdpSocket> {
@@ -756,7 +742,8 @@ pub fn bind_in_range(
   let mut last = None;
   for i in 0..span {
     let port = min + ((start + i) % span) as u16;
-    match crate::peer::bind_udp(SocketAddr::new(ip, port)) {
+    let addr = SocketAddr::new(ip, port);
+    match io.bind_udp(addr, UdpOpts::for_addr(addr)) {
       Ok(socket) => return Ok(socket),
       Err(e) => last = Some(e),
     }

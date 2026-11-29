@@ -9,13 +9,18 @@ use std::time::Duration;
 
 use rtci::data_channel::RTCDataChannelInit;
 
+use crate::Direction;
 use crate::IceServerSpec;
 use crate::JsEvent;
-use crate::NetGuard;
+use crate::NetGate;
 use crate::Peer;
 use crate::PeerOptions;
+use crate::PlainNetIo;
+use crate::Reach;
 use crate::ServerTransport;
-use crate::WebRtcError;
+use crate::Verdict;
+use crate::error::Error;
+use crate::error::ErrorKind;
 use crate::peer::Datagram;
 use crate::peer::MAX_ROUTES;
 use crate::peer::MAX_SDP_BYTES;
@@ -31,23 +36,33 @@ struct LoopbackGuard {
   refuse: Option<SocketAddr>,
 }
 
-impl NetGuard for LoopbackGuard {
-  fn connect(&self, addr: SocketAddr) -> Result<(), String> {
-    if Some(addr) == self.refuse {
-      return Err(format!("refused {addr}"));
+impl NetGate for LoopbackGuard {
+  fn decide(&self, reach: &Reach) -> Option<Verdict> {
+    if let Some(addr) = reach.socket_addr()
+      && reach.dir == Direction::Connect
+      && Some(addr) == self.refuse
+    {
+      return Some(Verdict::Deny(format!("refused {addr}")));
     }
-    Ok(())
+    Some(Verdict::Allow)
   }
-  fn listen(&self, _ip: IpAddr) -> Result<(), String> {
-    Ok(())
-  }
-  fn interfaces(&self) -> Result<(), String> {
-    Err("no interface enumeration in tests".to_string())
+  fn interfaces(&self) -> Option<Verdict> {
+    Some(Verdict::Deny(
+      "no interface enumeration in tests".to_string(),
+    ))
   }
 }
 
+/// [`Peer::new`] on the operating system's sockets.
+fn test_peer(
+  options: PeerOptions,
+  gate: Rc<dyn NetGate>,
+) -> Result<Rc<Peer>, Error> {
+  Peer::new(options, gate, Rc::new(PlainNetIo))
+}
+
 fn new_peer() -> Rc<Peer> {
-  Peer::new(
+  test_peer(
     PeerOptions::default(),
     Rc::new(LoopbackGuard { refuse: None }),
   )
@@ -232,7 +247,10 @@ async fn loopback_large_and_ordered_messages() {
   let too_big = vec![0u8; max + 1];
   assert!(matches!(
     a.send(id, false, &too_big),
-    Err(WebRtcError::Type(_))
+    Err(Error {
+      kind: ErrorKind::Type,
+      ..
+    })
   ));
   let buffered = a.send(id, false, &big).unwrap();
   assert!(buffered as usize >= big.len(), "bufferedAmount {buffered}");
@@ -302,7 +320,13 @@ async fn close_releases_sockets_and_ends_events() {
   assert!(a.next_events().await.is_none());
   assert!(matches!(
     a.send(id, true, b"late"),
-    Err(WebRtcError::InvalidState(_)) | Err(WebRtcError::Operation(_))
+    Err(Error {
+      kind: ErrorKind::InvalidState,
+      ..
+    }) | Err(Error {
+      kind: ErrorKind::Operation,
+      ..
+    })
   ));
   b.close();
   b.close(); // idempotent
@@ -311,7 +335,7 @@ async fn close_releases_sockets_and_ends_events() {
 #[tokio::test]
 async fn refused_remote_candidate_rejects() {
   let refused: SocketAddr = "127.0.0.1:40000".parse().unwrap();
-  let a = Peer::new(
+  let a = test_peer(
     PeerOptions::default(),
     Rc::new(LoopbackGuard {
       refuse: Some(refused),
@@ -331,7 +355,16 @@ async fn refused_remote_candidate_rejects() {
       None,
     )
     .unwrap_err();
-  assert!(matches!(err, WebRtcError::Permission(_)), "{err:?}");
+  assert!(
+    matches!(
+      err,
+      Error {
+        kind: ErrorKind::NotCapable,
+        ..
+      }
+    ),
+    "{err:?}"
+  );
   // mDNS and TCP candidates are accepted and skipped.
   a.add_ice_candidate(
     "candidate:2 1 udp 2130706431 0a1b2c3d.local 40001 typ host".to_string(),
@@ -541,11 +574,17 @@ fn ice_server_urls() {
 
   assert!(matches!(
     IceServerSpec::parse("turn:turn.example.org", None, None),
-    Err(WebRtcError::InvalidAccess(_))
+    Err(Error {
+      kind: ErrorKind::InvalidAccess,
+      ..
+    })
   ));
   assert!(matches!(
     IceServerSpec::parse("http://example.org", None, None),
-    Err(WebRtcError::Syntax(_))
+    Err(Error {
+      kind: ErrorKind::Syntax,
+      ..
+    })
   ));
   // No userinfo or path after the scheme (a SyntaxError before the TURN
   // credential check), an empty credential or a username over 509 bytes.
@@ -557,19 +596,28 @@ fn ice_server_urls() {
     assert!(
       matches!(
         IceServerSpec::parse(url, Some("u"), Some("p")),
-        Err(WebRtcError::Syntax(_))
+        Err(Error {
+          kind: ErrorKind::Syntax,
+          ..
+        })
       ),
       "{url}"
     );
   }
   assert!(matches!(
     IceServerSpec::parse("turn:turn.example.org", Some("u"), Some("")),
-    Err(WebRtcError::InvalidAccess(_))
+    Err(Error {
+      kind: ErrorKind::InvalidAccess,
+      ..
+    })
   ));
   let long = "u".repeat(510);
   assert!(matches!(
     IceServerSpec::parse("turns:turn.example.org", Some(&long), Some("p")),
-    Err(WebRtcError::InvalidAccess(_))
+    Err(Error {
+      kind: ErrorKind::InvalidAccess,
+      ..
+    })
   ));
   assert!(
     IceServerSpec::parse("turn:turn.example.org", Some(&long[1..]), Some("p"))
@@ -684,14 +732,16 @@ fn port_range_binds_inside_it() {
     .build()
     .unwrap();
   rt.block_on(async {
-    let a = crate::net::bind_in_range(ip, (47300, 47301)).unwrap();
-    let b = crate::net::bind_in_range(ip, (47300, 47301)).unwrap();
+    let a = crate::net::bind_in_range(&PlainNetIo, ip, (47300, 47301)).unwrap();
+    let b = crate::net::bind_in_range(&PlainNetIo, ip, (47300, 47301)).unwrap();
     let pa = a.local_addr().unwrap().port();
     let pb = b.local_addr().unwrap().port();
     assert!((47300..=47301).contains(&pa) && (47300..=47301).contains(&pb));
     assert_ne!(pa, pb);
     // The range is full.
-    assert!(crate::net::bind_in_range(ip, (47300, 47301)).is_err());
+    assert!(
+      crate::net::bind_in_range(&PlainNetIo, ip, (47300, 47301)).is_err()
+    );
   });
 }
 
@@ -705,11 +755,16 @@ fn loopback_network(tcp_port: Option<u16>) -> Rc<crate::net::Network> {
     ..Default::default()
   })
   .unwrap();
-  crate::net::Network::new(options, &LoopbackGuard { refuse: None }).unwrap()
+  crate::net::Network::new(
+    options,
+    &LoopbackGuard { refuse: None },
+    &PlainNetIo,
+  )
+  .unwrap()
 }
 
 fn peer_on(network: &Rc<crate::net::Network>) -> Rc<Peer> {
-  Peer::new(
+  test_peer(
     PeerOptions {
       network: Some(network.clone()),
       ..Default::default()
@@ -880,15 +935,12 @@ async fn mdns_host_candidates_resolve_between_peers() {
   use crate::net::NetworkArg;
   use crate::net::NetworkOptions;
   struct LanGuard;
-  impl NetGuard for LanGuard {
-    fn connect(&self, _addr: SocketAddr) -> Result<(), String> {
-      Ok(())
+  impl NetGate for LanGuard {
+    fn decide(&self, _reach: &Reach) -> Option<Verdict> {
+      Some(Verdict::Allow)
     }
-    fn listen(&self, _ip: IpAddr) -> Result<(), String> {
-      Ok(())
-    }
-    fn interfaces(&self) -> Result<(), String> {
-      Ok(())
+    fn interfaces(&self) -> Option<Verdict> {
+      Some(Verdict::Allow)
     }
   }
   let options = |mdns| {
@@ -899,10 +951,13 @@ async fn mdns_host_candidates_resolve_between_peers() {
     })
     .unwrap()
   };
-  let net_a = crate::net::Network::new(options(Some(true)), &LanGuard).unwrap();
-  let net_b = crate::net::Network::new(options(None), &LanGuard).unwrap();
+  let net_a =
+    crate::net::Network::new(options(Some(true)), &LanGuard, &PlainNetIo)
+      .unwrap();
+  let net_b =
+    crate::net::Network::new(options(None), &LanGuard, &PlainNetIo).unwrap();
   let new = |net: &Rc<crate::net::Network>| {
-    Peer::new(
+    test_peer(
       PeerOptions {
         network: Some(net.clone()),
         ..Default::default()
@@ -1237,10 +1292,28 @@ async fn oversized_descriptions_are_refused_before_the_engine() {
 
   for kind in ["offer", "answer", "pranswer"] {
     let err = a.set_local_description(kind, big.clone()).unwrap_err();
-    assert!(matches!(err, WebRtcError::Operation(_)), "{kind}: {err:?}");
+    assert!(
+      matches!(
+        err,
+        Error {
+          kind: ErrorKind::Operation,
+          ..
+        }
+      ),
+      "{kind}: {err:?}"
+    );
     let b = new_peer();
     let err = b.set_remote_description(kind, big.clone()).unwrap_err();
-    assert!(matches!(err, WebRtcError::Operation(_)), "{kind}: {err:?}");
+    assert!(
+      matches!(
+        err,
+        Error {
+          kind: ErrorKind::Operation,
+          ..
+        }
+      ),
+      "{kind}: {err:?}"
+    );
     assert!(err.to_string().contains("bytes"), "{err}");
   }
   // Nothing was applied: the real offer still sets.
@@ -1248,7 +1321,16 @@ async fn oversized_descriptions_are_refused_before_the_engine() {
 
   // A bad type is still a TypeError, whatever the text's size.
   let err = new_peer().set_remote_description("bogus", big).unwrap_err();
-  assert!(matches!(err, WebRtcError::Type(_)), "{err:?}");
+  assert!(
+    matches!(
+      err,
+      Error {
+        kind: ErrorKind::Type,
+        ..
+      }
+    ),
+    "{err:?}"
+  );
 
   // Exactly the limit passes the size check (and fails only as an SDP).
   let exact = "v".repeat(MAX_SDP_BYTES);

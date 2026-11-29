@@ -15,7 +15,7 @@ use bytes::Bytes;
 use rtci::rtp::packetizer::Depacketizer;
 use serde::Serialize;
 
-use crate::WebRtcError;
+use crate::error::Error;
 use crate::peer::Core;
 
 /// What a received frame's metadata names.
@@ -319,7 +319,7 @@ impl Core {
     &mut self,
     key: u32,
     on: bool,
-  ) -> Result<(), WebRtcError> {
+  ) -> Result<(), Error> {
     self.index_of(key)?;
     if on {
       self.transforms.assemblers.entry(key).or_insert(None);

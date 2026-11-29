@@ -38,9 +38,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
+use crate::rt::Cancel;
+use crate::rt::OrCancel;
 use bytes::BytesMut;
-use deno_core::CancelFuture;
-use deno_core::CancelHandle;
 use rtci::ice::Agent;
 use rtci::ice::AgentConfig;
 use rtci::ice::Event as AgentEvent;
@@ -57,8 +57,15 @@ use tokio::net::UdpSocket;
 use tokio::sync::Notify;
 use tokio::sync::mpsc;
 
-use crate::WebRtcError;
-use crate::peer::NetGuard;
+use crate::error::Error;
+use crate::error::ErrorKind;
+use crate::gate::GateExt;
+use crate::gate::NetGate;
+use crate::gate::Proto;
+use crate::gate::Reach;
+use crate::gate::ReachKind;
+use crate::net_io::NetIo;
+use crate::net_io::UdpOpts;
 use crate::peer::PairCandidate;
 use crate::peer::SelectedPair;
 use crate::peer::rtc_err;
@@ -119,12 +126,14 @@ struct IceCore {
 
 pub struct IceTransport {
   core: RefCell<IceCore>,
-  guard: Rc<dyn NetGuard>,
+  guard: Rc<dyn NetGate>,
+  /// The socket factory (`gather()` binds through it).
+  io: Rc<dyn NetIo>,
   /// Ops -> driver: there is something to flush.
   wake: Notify,
   /// Driver -> `next_events`: `core.events` is not empty.
   events_ready: Notify,
-  cancel: Rc<CancelHandle>,
+  cancel: Cancel,
   closed: Cell<bool>,
   driver_started: Cell<bool>,
 }
@@ -133,9 +142,12 @@ impl IceTransport {
   /// A transport with fresh local ICE parameters (RFC 8445 section 5.3:
   /// at least 24 bits of ufrag and 128 of password, which the agent
   /// generates), gathering nothing until `gather()`.
-  pub fn new(guard: Rc<dyn NetGuard>) -> Result<Rc<Self>, WebRtcError> {
+  pub fn new(
+    guard: Rc<dyn NetGate>,
+    io: Rc<dyn NetIo>,
+  ) -> Result<Rc<Self>, Error> {
     let provider = rtci::crypto::default_provider()
-      .map_err(|e| WebRtcError::Operation(e.to_string()))?;
+      .map_err(|e| Error::new(ErrorKind::Operation, e.to_string()))?;
     let config = AgentConfig {
       // `.local` names need the mDNS socket peer.rs opens for a connection;
       // a standalone transport takes literal addresses.
@@ -157,9 +169,10 @@ impl IceTransport {
         recv_rx: Some(recv_rx),
       }),
       guard,
+      io,
       wake: Notify::new(),
       events_ready: Notify::new(),
-      cancel: CancelHandle::new_rc(),
+      cancel: Cancel::new(),
       closed: Cell::new(false),
       driver_started: Cell::new(false),
     }))
@@ -175,15 +188,17 @@ impl IceTransport {
   /// `gather()`: binds a socket per host address and queues each host
   /// candidate, then the end of gathering. `relay_only` (`gatherPolicy:
   /// "relay"`) gathers no host candidate.
-  pub fn gather(self: &Rc<Self>, relay_only: bool) -> Result<(), WebRtcError> {
+  pub fn gather(self: &Rc<Self>, relay_only: bool) -> Result<(), Error> {
     if self.closed.get() {
-      return Err(WebRtcError::InvalidState(
+      return Err(Error::new(
+        ErrorKind::InvalidState,
         "The RTCIceTransport is closed".to_string(),
       ));
     }
     if !relay_only {
       for ip in host_addresses(&*self.guard) {
-        let socket = match crate::peer::bind_udp(SocketAddr::new(ip, 0)) {
+        let addr = SocketAddr::new(ip, 0);
+        let socket = match self.io.bind_udp(addr, UdpOpts::for_addr(addr)) {
           Ok(s) => Rc::new(s),
           Err(e) => {
             log::debug!("webrtc: RTCIceTransport bind on {ip}: {e}");
@@ -250,9 +265,10 @@ impl IceTransport {
     ufrag: String,
     pwd: String,
     controlling: bool,
-  ) -> Result<(), WebRtcError> {
+  ) -> Result<(), Error> {
     if self.closed.get() {
-      return Err(WebRtcError::InvalidState(
+      return Err(Error::new(
+        ErrorKind::InvalidState,
         "The RTCIceTransport is closed".to_string(),
       ));
     }
@@ -286,17 +302,20 @@ impl IceTransport {
   pub fn add_remote_candidate(
     self: &Rc<Self>,
     candidate: &str,
-  ) -> Result<(), WebRtcError> {
+  ) -> Result<(), Error> {
     if self.closed.get() {
-      return Err(WebRtcError::InvalidState(
+      return Err(Error::new(
+        ErrorKind::InvalidState,
         "The RTCIceTransport is closed".to_string(),
       ));
     }
     let value = candidate.trim();
     let value = value.strip_prefix("a=").unwrap_or(value);
     let value = value.strip_prefix("candidate:").unwrap_or(value);
-    let parsed = rtci::ice::candidate::unmarshal_candidate(value)
-      .map_err(|e| WebRtcError::Operation(format!("Invalid candidate: {e}")))?;
+    let parsed =
+      rtci::ice::candidate::unmarshal_candidate(value).map_err(|e| {
+        Error::new(ErrorKind::Operation, format!("Invalid candidate: {e}"))
+      })?;
     self
       .core
       .borrow_mut()
@@ -363,7 +382,7 @@ impl IceTransport {
     };
     let transport = self.clone();
     let cancel = self.cancel.clone();
-    deno_core::unsync::spawn(async move {
+    crate::rt::spawn(async move {
       let _ = run_driver(transport, rx).or_cancel(cancel).await;
     });
   }
@@ -371,14 +390,14 @@ impl IceTransport {
 
 impl IceCore {
   /// The send-side permission gate: once per destination address.
-  fn permit(&mut self, guard: &dyn NetGuard, addr: SocketAddr) -> bool {
+  fn permit(&mut self, guard: &dyn NetGate, addr: SocketAddr) -> bool {
     if self.allowed.contains(&addr) {
       return true;
     }
     if self.refused.contains(&addr) {
       return false;
     }
-    match guard.connect(addr) {
+    match guard.check(&Reach::connect(ReachKind::SendTo, Proto::Udp, addr)) {
       Ok(()) => {
         self.allowed.insert(addr);
         true
@@ -395,7 +414,7 @@ impl IceCore {
   /// pair is reported before the `connected` it comes with (the agent
   /// queues them the other way round), so `getSelectedCandidatePair()`
   /// already answers when the state changes.
-  fn pump(&mut self, guard: &dyn NetGuard) {
+  fn pump(&mut self, guard: &dyn NetGate) {
     while let Some(msg) = self.agent.poll_write() {
       let to = msg.transport.peer_addr;
       let local = msg.transport.local_addr;
@@ -452,17 +471,22 @@ impl IceCore {
 /// `DENO_WEBRTC_LOOPBACK_ONLY=1` or without interface enumeration
 /// (`--allow-sys=networkInterfaces`), else the interface addresses the
 /// listen permission allows (`127.0.0.1` when there is none).
-fn host_addresses(guard: &dyn NetGuard) -> Vec<IpAddr> {
+fn host_addresses(guard: &dyn NetGate) -> Vec<IpAddr> {
   let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
   let mut out = Vec::new();
-  if !crate::peer::loopback_only() && guard.interfaces().is_ok() {
+  let listen = |ip: IpAddr| {
+    guard
+      .check(&Reach::bind(ReachKind::Bind, Proto::Udp, ip))
+      .is_ok()
+  };
+  if !crate::peer::loopback_only() && guard.check_interfaces().is_ok() {
     for ip in crate::peer::interface_addresses(None) {
-      if out.len() < MAX_HOSTS && guard.listen(ip).is_ok() {
+      if out.len() < MAX_HOSTS && listen(ip) {
         out.push(ip);
       }
     }
   }
-  if out.is_empty() && guard.listen(loopback).is_ok() {
+  if out.is_empty() && listen(loopback) {
     out.push(loopback);
   }
   out
@@ -472,9 +496,9 @@ fn spawn_reader(
   socket: Rc<UdpSocket>,
   local: SocketAddr,
   tx: mpsc::Sender<Datagram>,
-  cancel: Rc<CancelHandle>,
+  cancel: Cancel,
 ) {
-  deno_core::unsync::spawn(
+  crate::rt::spawn(
     async move {
       let mut buf = vec![0u8; RECV_BUFFER_SIZE];
       loop {

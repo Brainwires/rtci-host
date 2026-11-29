@@ -70,7 +70,8 @@ use rtci::shared::marshal::Unmarshal;
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::WebRtcError;
+use crate::error::Error;
+use crate::error::ErrorKind;
 use crate::peer::Core;
 
 /// The MTU RTP packets are cut to (what browsers use; leaves room for SRTP,
@@ -83,7 +84,7 @@ const RTP_MTU: usize = 1200;
 /// simulcast header extensions), send-side congestion control (GCC over
 /// TWCC, with a pacer) and RFC 8888 congestion control feedback (`ack
 /// ccfb`), which carries ECN.
-pub fn media_stack() -> Result<(MediaEngine, Registry), WebRtcError> {
+pub fn media_stack() -> Result<(MediaEngine, Registry), Error> {
   media_stack_counting(Arc::default())
 }
 
@@ -91,7 +92,7 @@ pub fn media_stack() -> Result<(MediaEngine, Registry), WebRtcError> {
 /// refuses into `refusals` (a connection's `getStats()` reports them).
 pub(crate) fn media_stack_counting(
   refusals: Arc<PacerRefusals>,
-) -> Result<(MediaEngine, Registry), WebRtcError> {
+) -> Result<(MediaEngine, Registry), Error> {
   let mut media_engine = MediaEngine::default();
   media_engine
     .register_default_codecs()
@@ -614,7 +615,7 @@ impl Interceptor for FactorPacer {
 /// received packets as any other extension.
 fn register_header_extensions(
   media_engine: &mut MediaEngine,
-) -> Result<(), WebRtcError> {
+) -> Result<(), Error> {
   for (uri, kind) in [
     (rtci::sdp::extmap::SDES_MID_URI, RtpCodecKind::Audio),
     (rtci::sdp::extmap::AUDIO_LEVEL_URI, RtpCodecKind::Audio),
@@ -644,13 +645,14 @@ fn register_header_extensions(
   Ok(())
 }
 
-pub fn parse_kind(kind: &str) -> Result<RtpCodecKind, WebRtcError> {
+pub fn parse_kind(kind: &str) -> Result<RtpCodecKind, Error> {
   match kind {
     "audio" => Ok(RtpCodecKind::Audio),
     "video" => Ok(RtpCodecKind::Video),
-    other => Err(WebRtcError::Type(format!(
-      "'{other}' is not a valid media kind"
-    ))),
+    other => Err(Error::new(
+      ErrorKind::Type,
+      format!("'{other}' is not a valid media kind"),
+    )),
   }
 }
 
@@ -664,11 +666,12 @@ fn kind_str(kind: RtpCodecKind) -> &'static str {
 
 pub fn parse_direction(
   direction: &str,
-) -> Result<RTCRtpTransceiverDirection, WebRtcError> {
+) -> Result<RTCRtpTransceiverDirection, Error> {
   match RTCRtpTransceiverDirection::from(direction) {
-    RTCRtpTransceiverDirection::Unspecified => Err(WebRtcError::Type(format!(
-      "'{direction}' is not a valid RTCRtpTransceiverDirection"
-    ))),
+    RTCRtpTransceiverDirection::Unspecified => Err(Error::new(
+      ErrorKind::Type,
+      format!("'{direction}' is not a valid RTCRtpTransceiverDirection"),
+    )),
     d => Ok(d),
   }
 }
@@ -753,7 +756,7 @@ pub struct HeaderExtensionCapability {
 pub fn capabilities(
   kind: &str,
   _sender: bool,
-) -> Result<Option<Capabilities>, WebRtcError> {
+) -> Result<Option<Capabilities>, Error> {
   let Ok(kind_enum) = parse_kind(kind) else {
     return Ok(None);
   };
@@ -1146,10 +1149,13 @@ pub struct SenderFrameInfo {
 }
 
 /// A fake capture device's frame, for an encoded transform.
+///
+/// `P` is how the frame's bytes are held ([`crate::Payload`] from the
+/// engine); see [`FakeFrame::map_payload`].
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct FakeFrame {
-  pub data: deno_core::ToJsBuffer,
+pub struct FakeFrame<P = crate::peer::Payload> {
+  pub data: P,
   pub duration_ms: f64,
   pub key_frame: bool,
   pub width_height: Option<(u16, u16)>,
@@ -1159,6 +1165,20 @@ pub struct FakeFrame {
   /// (`header_extensions::audio_level`); `None` where the PCM isn't at hand
   /// (and for video).
   pub audio_level: Option<u8>,
+}
+
+impl<P> FakeFrame<P> {
+  /// The same frame with its bytes converted by `f`.
+  pub fn map_payload<Q>(self, f: impl FnOnce(P) -> Q) -> FakeFrame<Q> {
+    FakeFrame {
+      data: f(self.data),
+      duration_ms: self.duration_ms,
+      key_frame: self.key_frame,
+      width_height: self.width_height,
+      info: self.info,
+      audio_level: self.audio_level,
+    }
+  }
 }
 
 /// Whether an encoded video frame is a key frame (audio frames are not
@@ -1716,21 +1736,24 @@ impl Core {
     media.fake.remove(&key);
   }
 
-  pub(crate) fn index_of(&self, key: u32) -> Result<usize, WebRtcError> {
+  pub(crate) fn index_of(&self, key: u32) -> Result<usize, Error> {
     self
       .media
       .keys
       .iter()
       .position(|k| *k == key)
       .ok_or_else(|| {
-        WebRtcError::InvalidState("The transceiver is gone".to_string())
+        Error::new(
+          ErrorKind::InvalidState,
+          "The transceiver is gone".to_string(),
+        )
       })
   }
 
   pub(crate) fn add_transceiver(
     &mut self,
     arg: TransceiverArg,
-  ) -> Result<u32, WebRtcError> {
+  ) -> Result<u32, Error> {
     let kind = parse_kind(&arg.kind)?;
     let direction = parse_direction(&arg.direction)?;
     // Every W3C transceiver has a sender and a receiver: the engine's are
@@ -1838,7 +1861,7 @@ impl Core {
     key: u32,
     track: TrackArg,
     streams: Vec<String>,
-  ) -> Result<(), WebRtcError> {
+  ) -> Result<(), Error> {
     let index = self.index_of(key)?;
     let kind = self.media.kinds.get(&key).copied().unwrap_or_default();
     let streams = msid_streams(streams);
@@ -1880,7 +1903,8 @@ impl Core {
       return Ok(());
     }
     let Some(mut sender) = self.pc.rtp_sender(index.into()) else {
-      return Err(WebRtcError::InvalidState(
+      return Err(Error::new(
+        ErrorKind::InvalidState,
         "The transceiver has no sender".to_string(),
       ));
     };
@@ -1956,7 +1980,7 @@ impl Core {
     &mut self,
     key: u32,
     streams: Vec<String>,
-  ) -> Result<(), WebRtcError> {
+  ) -> Result<(), Error> {
     let index = self.index_of(key)?;
     if let Some(mut sender) = self.pc.rtp_sender(index.into()) {
       sender
@@ -1970,7 +1994,7 @@ impl Core {
     &mut self,
     key: u32,
     direction: &str,
-  ) -> Result<(), WebRtcError> {
+  ) -> Result<(), Error> {
     let direction = parse_direction(direction)?;
     let index = self.index_of(key)?;
     if direction.has_send() {
@@ -1982,10 +2006,7 @@ impl Core {
     Ok(())
   }
 
-  pub(crate) fn stop_transceiver(
-    &mut self,
-    key: u32,
-  ) -> Result<(), WebRtcError> {
+  pub(crate) fn stop_transceiver(&mut self, key: u32) -> Result<(), Error> {
     let index = self.index_of(key)?;
     self.media.paused.insert(key);
     self.media.reading.remove(&key);
@@ -1999,7 +2020,7 @@ impl Core {
     &mut self,
     index: usize,
     codecs: &[CodecArg],
-  ) -> Result<(), WebRtcError> {
+  ) -> Result<(), Error> {
     let kind = self
       .media
       .kinds
@@ -2015,10 +2036,10 @@ impl Core {
       .collect();
     if let Some(mut t) = self.pc.rtp_transceiver(index) {
       t.set_codec_preferences(params).map_err(|e| {
-        WebRtcError::InvalidModification(format!(
-          "setCodecPreferences: {e} ({} codec)",
-          kind_str(kind)
-        ))
+        Error::new(
+          ErrorKind::InvalidModification,
+          format!("setCodecPreferences: {e} ({} codec)", kind_str(kind)),
+        )
       })?;
     }
     Ok(())
@@ -2028,7 +2049,7 @@ impl Core {
     &mut self,
     key: u32,
     codecs: Vec<CodecArg>,
-  ) -> Result<(), WebRtcError> {
+  ) -> Result<(), Error> {
     let index = self.index_of(key)?;
     self.set_codec_preferences_inner(index, &codecs)
   }
@@ -2040,7 +2061,7 @@ impl Core {
     &mut self,
     key: u32,
     uris: Vec<String>,
-  ) -> Result<(), WebRtcError> {
+  ) -> Result<(), Error> {
     let index = self.index_of(key)?;
     let Some(mut t) = self.pc.rtp_transceiver(index) else {
       return Ok(());
@@ -2064,7 +2085,7 @@ impl Core {
     // implement (webrtc-extensions; RFC 8834 section 5.2), as the engine
     // does: what reaches here is what the engine takes.
     t.set_header_extensions_to_negotiate(list)
-      .map_err(|e| WebRtcError::InvalidModification(e.to_string()))?;
+      .map_err(|e| Error::new(ErrorKind::InvalidModification, e.to_string()))?;
     Ok(())
   }
 
@@ -2074,15 +2095,16 @@ impl Core {
     &mut self,
     rtp_header_encryption_policy: &str,
     always_negotiate_data_channels: bool,
-  ) -> Result<(), WebRtcError> {
+  ) -> Result<(), Error> {
     let policy = match rtp_header_encryption_policy {
       "disable" => RTCRtpHeaderEncryptionPolicy::Disable,
       "negotiate" => RTCRtpHeaderEncryptionPolicy::Negotiate,
       "require" => RTCRtpHeaderEncryptionPolicy::Require,
       other => {
-        return Err(WebRtcError::Type(format!(
-          "'{other}' is not a valid RTCRtpHeaderEncryptionPolicy"
-        )));
+        return Err(Error::new(
+          ErrorKind::Type,
+          format!("'{other}' is not a valid RTCRtpHeaderEncryptionPolicy"),
+        ));
       }
     };
     self
@@ -2183,7 +2205,7 @@ impl Core {
   pub(crate) fn sender_parameters(
     &mut self,
     key: u32,
-  ) -> Result<serde_json::Value, WebRtcError> {
+  ) -> Result<serde_json::Value, Error> {
     let index = self.index_of(key)?;
     // webrtc-pc 5.2 getParameters(): the codecs negotiated for sending. The
     // set is the engine's own (its sender's codecs: what this side offered
@@ -2249,7 +2271,7 @@ impl Core {
   pub(crate) fn receiver_parameters(
     &mut self,
     key: u32,
-  ) -> Result<serde_json::Value, WebRtcError> {
+  ) -> Result<serde_json::Value, Error> {
     let index = self.index_of(key)?;
     // webrtc-pc 5.3 getParameters(): the codecs the receiver is prepared to
     // receive, which are the local description's for its m-section.
@@ -2285,7 +2307,7 @@ impl Core {
     &mut self,
     key: u32,
     contributing: bool,
-  ) -> Result<Vec<serde_json::Value>, WebRtcError> {
+  ) -> Result<Vec<serde_json::Value>, Error> {
     self.index_of(key)?;
     let now = epoch_ms();
     let mut list: Vec<Source> = self
@@ -2324,14 +2346,16 @@ impl Core {
     &mut self,
     key: u32,
     data: &[u8],
-  ) -> Result<bool, WebRtcError> {
+  ) -> Result<bool, Error> {
     if self.media.paused.contains(&key) {
       return Ok(false);
     }
     let index = self.index_of(key)?;
     let mut buf = data;
-    let mut packet = rtci::rtp::packet::Packet::unmarshal(&mut buf)
-      .map_err(|e| WebRtcError::Type(format!("Not an RTP packet: {e}")))?;
+    let mut packet =
+      rtci::rtp::packet::Packet::unmarshal(&mut buf).map_err(|e| {
+        Error::new(ErrorKind::Type, format!("Not an RTP packet: {e}"))
+      })?;
     let Some(mut sender) = self.pc.rtp_sender(index.into()) else {
       return Ok(false);
     };
@@ -2370,7 +2394,7 @@ impl Core {
     key: u32,
     data: &[u8],
     duration_ms: f64,
-  ) -> Result<bool, WebRtcError> {
+  ) -> Result<bool, Error> {
     self.write_frame_at(key, data, duration_ms, None)
   }
 
@@ -2384,7 +2408,7 @@ impl Core {
   fn sender_packetizer(
     &mut self,
     key: u32,
-  ) -> Result<Option<&mut SenderPacketizer>, WebRtcError> {
+  ) -> Result<Option<&mut SenderPacketizer>, Error> {
     if self.media.paused.contains(&key) {
       return Ok(None);
     }
@@ -2413,10 +2437,13 @@ impl Core {
     };
     if needs_new {
       let Some(payloader) = payloader_for(&codec.rtp_codec.mime_type) else {
-        return Err(WebRtcError::NotSupported(format!(
-          "writeFrame can't packetize {}; write RTP packets instead",
-          codec.rtp_codec.mime_type
-        )));
+        return Err(Error::new(
+          ErrorKind::NotSupported,
+          format!(
+            "writeFrame can't packetize {}; write RTP packets instead",
+            codec.rtp_codec.mime_type
+          ),
+        ));
       };
       let packetizer = rtci::rtp::packetizer::new_packetizer(
         now,
@@ -2452,7 +2479,7 @@ impl Core {
     &mut self,
     key: u32,
     duration_ms: f64,
-  ) -> Result<Option<SenderFrameInfo>, WebRtcError> {
+  ) -> Result<Option<SenderFrameInfo>, Error> {
     let Some(p) = self.sender_packetizer(key)? else {
       return Ok(None);
     };
@@ -2476,7 +2503,7 @@ impl Core {
     data: &[u8],
     duration_ms: f64,
     rtp_timestamp: Option<u32>,
-  ) -> Result<bool, WebRtcError> {
+  ) -> Result<bool, Error> {
     let index = self.index_of(key)?;
     let now = Instant::now();
     let Some(p) = self.sender_packetizer(key)? else {
@@ -2496,7 +2523,9 @@ impl Core {
     let mut packets = p
       .packetizer
       .packetize(now, &Bytes::copy_from_slice(data), samples)
-      .map_err(|e| WebRtcError::Type(format!("Could not packetize: {e}")))?;
+      .map_err(|e| {
+        Error::new(ErrorKind::Type, format!("Could not packetize: {e}"))
+      })?;
     // The timestamps are ours, so a frame's metadata can name its own.
     for packet in &mut packets {
       packet.header.timestamp = timestamp;
@@ -2558,7 +2587,7 @@ impl Core {
     &mut self,
     key: u32,
     stereo: bool,
-  ) -> Result<Option<FakeFrame>, WebRtcError> {
+  ) -> Result<Option<FakeFrame>, Error> {
     let Some(mime) = self.sender_packetizer(key)?.map(|p| p.mime_type.clone())
     else {
       return Ok(None);
@@ -2571,7 +2600,7 @@ impl Core {
       return Ok(None);
     };
     Ok(Some(FakeFrame {
-      data: data.to_vec().into(),
+      data: crate::peer::Payload::new(data.to_vec()),
       duration_ms,
       key_frame: is_key_frame(&mime, data),
       width_height: frame_size(&mime, data),
@@ -2588,7 +2617,7 @@ impl Core {
     &mut self,
     key: u32,
     stereo: bool,
-  ) -> Result<bool, WebRtcError> {
+  ) -> Result<bool, Error> {
     if self.media.paused.contains(&key) {
       return Ok(false);
     }
@@ -2619,7 +2648,7 @@ impl Core {
     key: u32,
     event: u8,
     duration_ms: u32,
-  ) -> Result<bool, WebRtcError> {
+  ) -> Result<bool, Error> {
     let index = self.index_of(key)?;
     let Some(mut sender) = self.pc.rtp_sender(index.into()) else {
       return Ok(false);
@@ -2703,10 +2732,7 @@ impl Core {
   }
 
   /// `Deno.webrtc` `requestKeyFrame`: a PLI to the remote sender.
-  pub(crate) fn request_key_frame(
-    &mut self,
-    key: u32,
-  ) -> Result<bool, WebRtcError> {
+  pub(crate) fn request_key_frame(&mut self, key: u32) -> Result<bool, Error> {
     let index = self.index_of(key)?;
     let Some(mut receiver) = self.pc.rtp_receiver(index.into()) else {
       return Ok(false);

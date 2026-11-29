@@ -32,7 +32,7 @@
 //!
 //! Guards the engine doesn't provide:
 //!
-//! - **Net permission gate** ([`NetGuard`]): every datagram is sent only to
+//! - **Net permission gate** ([`NetGate`]): every datagram is sent only to
 //!   an allowed address (checked once per address); a refused one is never
 //!   sent to and is reported as an `icecandidateerror`.
 //! - **Selected-pair filter**: the engine doesn't check where a non-STUN
@@ -56,7 +56,6 @@ use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
-use std::net::Ipv6Addr;
 use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
 use std::rc::Rc;
@@ -67,10 +66,9 @@ use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
+use crate::rt::Cancel;
+use crate::rt::OrCancel;
 use bytes::BytesMut;
-use deno_core::CancelFuture;
-use deno_core::CancelHandle;
-use deno_core::ToJsBuffer;
 use rtci::data_channel::RTCDataChannelId;
 use rtci::data_channel::RTCDataChannelInit;
 use rtci::data_channel::RTCDataChannelState;
@@ -120,16 +118,23 @@ use rtci::turn::client::Event as TurnEvent;
 use serde::Serialize;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
-use tokio::net::UdpSocket;
 use tokio::sync::Notify;
 use tokio::sync::mpsc;
 
-use crate::WebRtcError;
 use crate::ecn::EcnUdpSocket;
+use crate::error::Error;
+use crate::error::ErrorKind;
+use crate::gate::GateExt;
+use crate::gate::NetGate;
+use crate::gate::Proto;
+use crate::gate::Reach;
+use crate::gate::ReachKind;
 use crate::media::MediaState;
 use crate::net::MdnsMode;
 use crate::net::Network;
 use crate::net::NetworkOptions;
+use crate::net_io::NetIo;
+use crate::net_io::UdpOpts;
 
 /// The largest UDP payload read from a socket. ICE, DTLS and SCTP packets
 /// stay under the path MTU; this leaves room for jumbo frames.
@@ -179,21 +184,6 @@ const MDNS_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 /// The longest TURN username STUN carries (RFC 8489 section 14.3).
 const MAX_TURN_USERNAME_BYTES: usize = 509;
 
-/// The net permission gate. Production code wraps the runtime's
-/// `PermissionsContainer` (lib.rs); tests use their own guards.
-pub trait NetGuard {
-  /// May the connection send to `addr`? (`--allow-net` /
-  /// `--allow-net-connect` for `ip:port`.)
-  fn connect(&self, addr: SocketAddr) -> Result<(), String>;
-  /// May the connection bind a UDP socket on `ip`? (`--allow-net` /
-  /// `--allow-net-listen` for `ip`.)
-  fn listen(&self, ip: IpAddr) -> Result<(), String>;
-  /// May the connection list the machine's interface addresses (its host
-  /// candidates)? (`--allow-sys=networkInterfaces`, as
-  /// `Deno.networkInterfaces()`.)
-  fn interfaces(&self) -> Result<(), String>;
-}
-
 /// How a STUN/TURN client reaches its server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServerTransport {
@@ -223,9 +213,12 @@ impl IceServerSpec {
     url: &str,
     username: Option<&str>,
     credential: Option<&str>,
-  ) -> Result<Self, WebRtcError> {
+  ) -> Result<Self, Error> {
     let parsed = IceUrl::parse_url(url).map_err(|e| {
-      WebRtcError::Syntax(format!("Invalid ICE server URL '{url}': {e}"))
+      Error::new(
+        ErrorKind::Syntax,
+        format!("Invalid ICE server URL '{url}': {e}"),
+      )
     })?;
     // RFC 7064 / 7065: `scheme ":" host [":" port]` and, for TURN, a
     // `?transport=` query; no userinfo, authority or path.
@@ -233,9 +226,12 @@ impl IceServerSpec {
       .split_once(':')
       .map_or("", |(_, rest)| rest.split('?').next().unwrap_or_default());
     if address.contains(['@', '/', '\\']) {
-      return Err(WebRtcError::Syntax(format!(
-        "Invalid ICE server URL '{url}': only a host and a port may follow the scheme"
-      )));
+      return Err(Error::new(
+        ErrorKind::Syntax,
+        format!(
+          "Invalid ICE server URL '{url}': only a host and a port may follow the scheme"
+        ),
+      ));
     }
     let turn = matches!(parsed.scheme, SchemeType::Turn | SchemeType::Turns);
     if turn {
@@ -246,14 +242,20 @@ impl IceServerSpec {
         (Some(username), Some(_))
           if username.len() > MAX_TURN_USERNAME_BYTES =>
         {
-          return Err(WebRtcError::InvalidAccess(format!(
-            "TURN server '{url}': the username is longer than {MAX_TURN_USERNAME_BYTES} bytes"
-          )));
+          return Err(Error::new(
+            ErrorKind::InvalidAccess,
+            format!(
+              "TURN server '{url}': the username is longer than {MAX_TURN_USERNAME_BYTES} bytes"
+            ),
+          ));
         }
         _ => {
-          return Err(WebRtcError::InvalidAccess(format!(
-            "TURN server '{url}' needs a username and a non-empty credential"
-          )));
+          return Err(Error::new(
+            ErrorKind::InvalidAccess,
+            format!(
+              "TURN server '{url}' needs a username and a non-empty credential"
+            ),
+          ));
         }
       }
     }
@@ -352,12 +354,16 @@ pub struct PeerOptions {
   pub network: Option<Rc<Network>>,
 }
 
-/// An event for JavaScript, delivered in batches by
-/// `op_webrtc_pc_next_events`. Data channels are named by their engine
-/// handle (`channel`), which exists before the SCTP stream id does.
+/// An event for JavaScript, delivered in batches by [`Peer::next_events`].
+/// Data channels are named by their engine handle (`channel`), which
+/// exists before the SCTP stream id does.
+///
+/// `P` is how a received payload is held: [`Payload`] from the engine; a
+/// front end that hands buffers to its JavaScript without a copy swaps it
+/// for its own buffer type with [`JsEvent::map_payload`].
 #[derive(Serialize, Debug)]
 #[serde(tag = "type")]
-pub enum JsEvent {
+pub enum JsEvent<P = Payload> {
   #[serde(rename = "icecandidate", rename_all = "camelCase")]
   IceCandidate {
     candidate: String,
@@ -427,11 +433,7 @@ pub enum JsEvent {
   #[serde(rename = "dcsent")]
   DataChannelSent { channel: u32, bytes: f64 },
   #[serde(rename = "dcmessage")]
-  DataChannelMessage {
-    channel: u32,
-    text: bool,
-    data: Payload,
-  },
+  DataChannelMessage { channel: u32, text: bool, data: P },
   /// A receiver's first RTP packet since JavaScript last muted its track:
   /// the track unmutes, unless JavaScript muted it again (or started
   /// receiving again) since, which `generation` tells.
@@ -439,7 +441,7 @@ pub enum JsEvent {
   TrackUnmute { transceiver: u32, generation: u32 },
   /// An RTP packet for a `Deno.webrtc.readRtp()` reader (header included).
   #[serde(rename = "rtp")]
-  Rtp { transceiver: u32, data: Payload },
+  Rtp { transceiver: u32, data: P },
   /// The remote receiver asked a sender for a key frame (PLI / FIR).
   #[serde(rename = "keyframerequest")]
   KeyFrameRequest { transceiver: u32 },
@@ -447,7 +449,7 @@ pub enum JsEvent {
   #[serde(rename = "encodedframe")]
   EncodedFrame {
     transceiver: u32,
-    data: Payload,
+    data: P,
     #[serde(rename = "keyFrame")]
     key_frame: bool,
     width: Option<u16>,
@@ -469,7 +471,7 @@ pub enum JsEvent {
   #[serde(rename = "mediaframe")]
   MediaFrame {
     transceiver: u32,
-    data: Payload,
+    data: P,
     #[serde(rename = "keyFrame")]
     key_frame: bool,
     #[serde(rename = "mimeType")]
@@ -481,26 +483,181 @@ pub enum JsEvent {
   },
 }
 
-/// A received message's bytes, handed to V8 without a copy (as a
-/// `ToJsBuffer`) when the event is serialized.
-#[derive(Debug)]
-pub struct Payload(RefCell<Option<Vec<u8>>>);
+/// A received payload's bytes (a data channel message, an RTP packet, a
+/// frame). Serializes as bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Payload(bytes::Bytes);
 
 impl Payload {
-  fn new(bytes: Vec<u8>) -> Self {
-    Self(RefCell::new(Some(bytes)))
+  pub(crate) fn new(bytes: impl Into<bytes::Bytes>) -> Self {
+    Self(bytes.into())
+  }
+
+  pub fn as_bytes(&self) -> &[u8] {
+    &self.0
+  }
+
+  /// The bytes (`Vec::from` of them takes the buffer without a copy when
+  /// nothing else holds it).
+  pub fn into_bytes(self) -> bytes::Bytes {
+    self.0
   }
 
   #[cfg(test)]
   pub fn bytes(&self) -> Vec<u8> {
-    self.0.borrow().clone().unwrap_or_default()
+    self.0.to_vec()
   }
 }
 
 impl Serialize for Payload {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-    let bytes = self.0.borrow_mut().take().unwrap_or_default();
-    ToJsBuffer::from(bytes).serialize(s)
+    s.serialize_bytes(&self.0)
+  }
+}
+
+impl<P> JsEvent<P> {
+  /// The same event with its payload (if any) converted by `f`.
+  pub fn map_payload<Q>(self, f: impl FnOnce(P) -> Q) -> JsEvent<Q> {
+    use JsEvent as E;
+    match self {
+      E::IceCandidate {
+        candidate,
+        sdp_mid,
+        sdp_m_line_index,
+        username_fragment,
+        url,
+      } => E::IceCandidate {
+        candidate,
+        sdp_mid,
+        sdp_m_line_index,
+        username_fragment,
+        url,
+      },
+      E::IceCandidateError {
+        address,
+        port,
+        url,
+        error_code,
+        error_text,
+      } => E::IceCandidateError {
+        address,
+        port,
+        url,
+        error_code,
+        error_text,
+      },
+      E::SignalingState { state } => E::SignalingState { state },
+      E::IceGatheringState { state } => E::IceGatheringState { state },
+      E::IceConnectionState { state } => E::IceConnectionState { state },
+      E::ConnectionState { state } => E::ConnectionState { state },
+      E::NegotiationNeeded => E::NegotiationNeeded,
+      E::SctpState { state } => E::SctpState { state },
+      E::DtlsState { state } => E::DtlsState { state },
+      E::DataChannelOpen {
+        channel,
+        id,
+        label,
+        protocol,
+        ordered,
+        max_packet_life_time,
+        max_retransmits,
+        negotiated,
+        priority,
+      } => E::DataChannelOpen {
+        channel,
+        id,
+        label,
+        protocol,
+        ordered,
+        max_packet_life_time,
+        max_retransmits,
+        negotiated,
+        priority,
+      },
+      E::DataChannelClosing { channel } => E::DataChannelClosing { channel },
+      E::DataChannelClose { channel } => E::DataChannelClose { channel },
+      E::DataChannelError {
+        channel,
+        error_detail,
+        message,
+        sctp_cause_code,
+        label,
+        id,
+      } => E::DataChannelError {
+        channel,
+        error_detail,
+        message,
+        sctp_cause_code,
+        label,
+        id,
+      },
+      E::DataChannelSent { channel, bytes } => {
+        E::DataChannelSent { channel, bytes }
+      }
+      E::DataChannelMessage {
+        channel,
+        text,
+        data,
+      } => E::DataChannelMessage {
+        channel,
+        text,
+        data: f(data),
+      },
+      E::TrackUnmute {
+        transceiver,
+        generation,
+      } => E::TrackUnmute {
+        transceiver,
+        generation,
+      },
+      E::Rtp { transceiver, data } => E::Rtp {
+        transceiver,
+        data: f(data),
+      },
+      E::KeyFrameRequest { transceiver } => E::KeyFrameRequest { transceiver },
+      E::EncodedFrame {
+        transceiver,
+        data,
+        key_frame,
+        width,
+        height,
+        info,
+      } => E::EncodedFrame {
+        transceiver,
+        data: f(data),
+        key_frame,
+        width,
+        height,
+        info,
+      },
+      E::TrackMute { transceiver } => E::TrackMute { transceiver },
+      E::TrackResize {
+        transceiver,
+        width,
+        height,
+      } => E::TrackResize {
+        transceiver,
+        width,
+        height,
+      },
+      E::MediaFrame {
+        transceiver,
+        data,
+        key_frame,
+        mime_type,
+        rtp_timestamp,
+        width,
+        height,
+      } => E::MediaFrame {
+        transceiver,
+        data: f(data),
+        key_frame,
+        mime_type,
+        rtp_timestamp,
+        width,
+        height,
+      },
+    }
   }
 }
 
@@ -656,6 +813,8 @@ pub struct Core {
   remote_gathered: bool,
   /// The connection itself, for a shared-port network's routes.
   this: Weak<Peer>,
+  /// The socket factory (every socket the connection opens).
+  pub(crate) io: Rc<dyn NetIo>,
   /// ICE-TCP connections by remote address.
   tcp_links: HashMap<SocketAddr, TcpLink>,
   /// Remote passive candidates being dialled, with the frames waiting for
@@ -749,19 +908,19 @@ pub struct PeerDescriptions {
 }
 
 pub struct Peer {
-  pub core: RefCell<Core>,
-  guard: Rc<dyn NetGuard>,
+  pub(crate) core: RefCell<Core>,
+  guard: Rc<dyn NetGate>,
   /// Ops -> driver: there is something to flush.
   wake: Notify,
   /// Driver -> `op_webrtc_pc_next_events`: `core.events` is not empty.
   events_ready: Notify,
-  cancel: Rc<CancelHandle>,
+  cancel: Cancel,
   closed: Cell<bool>,
   driver_started: Cell<bool>,
 }
 
-pub(crate) fn rtc_err(e: impl std::fmt::Display) -> WebRtcError {
-  WebRtcError::Operation(e.to_string())
+pub(crate) fn rtc_err(e: impl std::fmt::Display) -> Error {
+  Error::new(ErrorKind::Operation, e.to_string())
 }
 
 /// The largest session description handed to the engine, in bytes (the
@@ -772,14 +931,17 @@ pub(crate) const MAX_SDP_BYTES: usize = 1 << 20;
 /// anything reads it, with the OperationError a description the engine can't
 /// parse gets. A rollback's text is ignored, and an unknown type stays the
 /// TypeError `description` reports.
-pub(crate) fn check_sdp_size(kind: &str, sdp: &str) -> Result<(), WebRtcError> {
+pub(crate) fn check_sdp_size(kind: &str, sdp: &str) -> Result<(), Error> {
   if matches!(kind, "offer" | "answer" | "pranswer")
     && sdp.len() > MAX_SDP_BYTES
   {
-    return Err(WebRtcError::Operation(format!(
-      "session description of {} bytes exceeds {MAX_SDP_BYTES}",
-      sdp.len()
-    )));
+    return Err(Error::new(
+      ErrorKind::Operation,
+      format!(
+        "session description of {} bytes exceeds {MAX_SDP_BYTES}",
+        sdp.len()
+      ),
+    ));
   }
   Ok(())
 }
@@ -937,16 +1099,16 @@ pub(crate) fn answer_with_offered_formats(answer: &str, offer: &str) -> String {
 /// An engine error applying a description: a type the signaling state
 /// doesn't take (RFC 9429 §5.5 / §5.6) is an InvalidStateError (W3C "set the
 /// RTCSessionDescription", step 4); anything else an OperationError.
-fn description_err(e: RtcError) -> WebRtcError {
+fn description_err(e: RtcError) -> Error {
   match e {
     RtcError::ErrSignalingStateCannotRollback
     | RtcError::ErrSignalingStateProposedTransitionInvalid(_) => {
-      WebRtcError::InvalidState(e.to_string())
+      Error::new(ErrorKind::InvalidState, e.to_string())
     }
     // A description the engine can't apply as written (the legacy
     // InvalidAccessError browsers and the WPT keep).
     RtcError::ErrSessionDescriptionInvalidIceCredentials => {
-      WebRtcError::InvalidAccess(e.to_string())
+      Error::new(ErrorKind::InvalidAccess, e.to_string())
     }
     e => rtc_err(e),
   }
@@ -1018,11 +1180,12 @@ pub fn classify_remote_candidate(
   candidate: &str,
   tcp: bool,
   mdns: bool,
-) -> Result<RemoteCandidate, WebRtcError> {
+) -> Result<RemoteCandidate, Error> {
   let Some((transport, address, port)) = candidate_address(candidate) else {
-    return Err(WebRtcError::Operation(format!(
-      "Invalid ICE candidate '{candidate}'"
-    )));
+    return Err(Error::new(
+      ErrorKind::Operation,
+      format!("Invalid ICE candidate '{candidate}'"),
+    ));
   };
   let is_tcp = match transport.as_str() {
     "udp" => false,
@@ -1063,65 +1226,17 @@ fn is_mdns_name(address: &str) -> bool {
 /// needs (listening on the wildcard address, sending to the mDNS group) and
 /// interface enumeration, without which the connection is on loopback and
 /// can't reach a LAN address anyway.
-fn mdns_permitted(guard: &dyn NetGuard) -> Result<(), String> {
+fn mdns_permitted(guard: &dyn NetGate) -> Result<(), String> {
   if loopback_only() {
     return Err("DENO_WEBRTC_LOOPBACK_ONLY=1".to_string());
   }
-  guard.interfaces()?;
-  guard.listen(IpAddr::V4(Ipv4Addr::UNSPECIFIED))?;
-  guard.connect(MDNS_DEST_ADDR)
-}
-
-/// The mDNS socket: port 5353 on every IPv4 interface, shared with the
-/// host's own responder (address reuse), in the mDNS group.
-fn bind_mdns(hosts: &[IpAddr]) -> std::io::Result<UdpSocket> {
-  let mdns_addr = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), MDNS_PORT);
-  // denext: under a kernel sandbox with a broker the socket is the
-  // broker's to make (bound already), when the grant lets it hand one out.
-  let routed = deno_net_route::open_udp(&deno_net_route::UdpOpen {
-    bind: mdns_addr,
-    connect: None,
-    host: None,
-    reuse_address: true,
-    reuse_port: true,
-    ipv6_only: None,
-  })
-  .transpose()?
-  .map(socket2::Socket::from);
-  let is_routed = routed.is_some();
-  let socket = match routed {
-    Some(socket) => socket,
-    None => socket2::Socket::new(
-      socket2::Domain::IPV4,
-      socket2::Type::DGRAM,
-      Some(socket2::Protocol::UDP),
-    )?,
-  };
-  if !is_routed {
-    socket.set_reuse_address(true)?;
-    #[cfg(all(unix, not(target_os = "solaris"), not(target_os = "illumos")))]
-    socket.set_reuse_port(true)?;
-  }
-  socket.set_nonblocking(true)?;
-  socket.set_multicast_ttl_v4(255)?;
-  socket.set_multicast_loop_v4(true)?;
-  if !is_routed {
-    socket.bind(&mdns_addr.into())?;
-  }
-  let group = rtci::mdns::MDNS_MULTICAST_IPV4;
-  let mut joined = false;
-  for ip in hosts {
-    if let IpAddr::V4(iface) = ip
-      && !iface.is_loopback()
-      && socket.join_multicast_v4(&group, iface).is_ok()
-    {
-      joined = true;
-    }
-  }
-  if !joined {
-    socket.join_multicast_v4(&group, &Ipv4Addr::UNSPECIFIED)?;
-  }
-  UdpSocket::from_std(socket.into())
+  guard.check_interfaces()?;
+  guard.check(&Reach::bind(
+    ReachKind::Mdns,
+    Proto::Udp,
+    IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+  ))?;
+  guard.check(&Reach::connect(ReachKind::Mdns, Proto::Udp, MDNS_DEST_ADDR))
 }
 
 /// An `a=simulcast` value (RFC 8853 section 5.1: `<direction> <alt-list>
@@ -1303,53 +1418,6 @@ pub(crate) fn interface_addresses(names: Option<&[String]>) -> Vec<IpAddr> {
   out
 }
 
-/// Binds a UDP socket (an IPv6 one IPv6-only, so the two families stay
-/// apart).
-pub(crate) fn bind_udp(addr: SocketAddr) -> std::io::Result<UdpSocket> {
-  // denext: under a kernel sandbox with a broker the socket is the
-  // broker's to make, when the grant lets it hand one out (an ICE socket
-  // sends to every candidate, so a host-scoped grant has none).
-  if let Some(socket) = deno_net_route::open_udp(&deno_net_route::UdpOpen {
-    bind: addr,
-    connect: None,
-    host: None,
-    reuse_address: false,
-    reuse_port: false,
-    ipv6_only: addr.is_ipv6().then_some(true),
-  }) {
-    return UdpSocket::from_std(socket?);
-  }
-  let domain = if addr.is_ipv4() {
-    socket2::Domain::IPV4
-  } else {
-    socket2::Domain::IPV6
-  };
-  let socket = socket2::Socket::new(
-    domain,
-    socket2::Type::DGRAM,
-    Some(socket2::Protocol::UDP),
-  )?;
-  if addr.is_ipv6() {
-    socket.set_only_v6(true)?;
-  }
-  socket.set_nonblocking(true)?;
-  socket.bind(&addr.into())?;
-  UdpSocket::from_std(socket.into())
-}
-
-/// The local IP the OS sends to `peer` from: a connected UDP probe (no
-/// datagram leaves the machine).
-fn route_to(peer: IpAddr) -> Option<IpAddr> {
-  let unspecified: IpAddr = if peer.is_ipv4() {
-    Ipv4Addr::UNSPECIFIED.into()
-  } else {
-    Ipv6Addr::UNSPECIFIED.into()
-  };
-  let probe = std::net::UdpSocket::bind((unspecified, 0)).ok()?;
-  probe.connect((peer, 9)).ok()?;
-  Some(probe.local_addr().ok()?.ip())
-}
-
 /// RFC 7983 demultiplexing: a STUN message starts with 0-3.
 fn is_stun(data: &[u8]) -> bool {
   data.first().is_some_and(|b| *b < 4)
@@ -1357,7 +1425,7 @@ fn is_stun(data: &[u8]) -> bool {
 
 fn candidate_line(
   candidate: rtci::shared::error::Result<rtci::ice::candidate::Candidate>,
-) -> Result<String, WebRtcError> {
+) -> Result<String, Error> {
   let candidate = candidate.map_err(rtc_err)?;
   Ok(
     RTCIceCandidate::from(&candidate)
@@ -1378,10 +1446,7 @@ fn base_config(addr: SocketAddr) -> CandidateConfig {
 }
 
 /// An ICE-TCP host candidate's line.
-fn tcp_host_line(
-  addr: SocketAddr,
-  tcp_type: TcpType,
-) -> Result<String, WebRtcError> {
+fn tcp_host_line(addr: SocketAddr, tcp_type: TcpType) -> Result<String, Error> {
   candidate_line(
     CandidateHostConfig {
       base_config: CandidateConfig {
@@ -1462,7 +1527,7 @@ impl Core {
     &mut self,
     candidate: String,
     url: Option<String>,
-  ) -> Result<(), WebRtcError> {
+  ) -> Result<(), Error> {
     self
       .pc
       .add_local_candidate(RTCIceCandidateInit {
@@ -1642,14 +1707,19 @@ impl Core {
   }
 
   /// The send-side permission gate: once per destination address.
-  fn permit(&mut self, guard: &dyn NetGuard, addr: SocketAddr) -> bool {
+  fn permit(
+    &mut self,
+    guard: &dyn NetGate,
+    addr: SocketAddr,
+    proto: Proto,
+  ) -> bool {
     if self.allowed.contains(&addr) {
       return true;
     }
     if self.refused.contains(&addr) {
       return false;
     }
-    match guard.connect(addr) {
+    match guard.check(&Reach::connect(ReachKind::SendTo, proto, addr)) {
       Ok(()) => {
         self.allowed.insert(addr);
         true
@@ -1725,7 +1795,9 @@ impl Core {
       // With one host address (or none) a probe could give no other answer.
       e.hosts.first().copied().unwrap_or(from.ip())
     } else {
-      let ip = route_to(from.ip())
+      let ip = self
+        .io
+        .route_probe(from.ip())
         .filter(|ip| e.hosts.contains(ip))
         .or_else(|| e.hosts.first().copied())
         .unwrap_or(from.ip());
@@ -1936,11 +2008,14 @@ impl Core {
     if let Some(peer) = self.this.upgrade() {
       let cancel = peer.cancel.clone();
       let weak = self.this.clone();
-      deno_core::unsync::spawn(
+      let io = self.io.clone();
+      crate::rt::spawn(
         async move {
-          let stream =
-            tokio::time::timeout(TCP_CONNECT_TIMEOUT, connect_tcp(bind, to))
-              .await;
+          let stream = tokio::time::timeout(
+            TCP_CONNECT_TIMEOUT,
+            connect_tcp(&*io, bind, to),
+          )
+          .await;
           let Some(peer) = weak.upgrade() else {
             return;
           };
@@ -2018,7 +2093,7 @@ impl Core {
         .flat_map(|e| e.hosts.clone())
         .collect()
     };
-    let socket = match bind_mdns(&hosts) {
+    let socket = match self.io.bind_mdns(&hosts) {
       Ok(socket) => Rc::new(EcnUdpSocket::plain(socket)),
       Err(e) => {
         self.mdns_failed = true;
@@ -2067,7 +2142,7 @@ impl Core {
   }
 
   /// Sends what the engine wants sent, through the socket or a TURN relay.
-  fn flush_engine_writes(&mut self, guard: &dyn NetGuard) -> bool {
+  fn flush_engine_writes(&mut self, guard: &dyn NetGate) -> bool {
     let mut progressed = false;
     while let Some(msg) = self.pc.poll_write() {
       progressed = true;
@@ -2080,10 +2155,10 @@ impl Core {
         }
         continue;
       }
-      if !self.permit(guard, to) {
+      let tcp = msg.transport.transport_protocol == TransportProtocol::TCP;
+      if !self.permit(guard, to, if tcp { Proto::Tcp } else { Proto::Udp }) {
         continue;
       }
-      let tcp = msg.transport.transport_protocol == TransportProtocol::TCP;
       if !is_stun(&msg.message) {
         self.selected = Some((local, to));
         self.selected_tcp = tcp;
@@ -2601,7 +2676,7 @@ impl Core {
   }
 
   /// One driver pass: loop until the engine and the clients are idle.
-  fn pump(&mut self, guard: &dyn NetGuard) {
+  fn pump(&mut self, guard: &dyn NetGate) {
     let now = Instant::now();
     if self
       .ice_up_at
@@ -2810,8 +2885,9 @@ impl Core {
 impl Peer {
   pub fn new(
     options: PeerOptions,
-    guard: Rc<dyn NetGuard>,
-  ) -> Result<Rc<Self>, WebRtcError> {
+    guard: Rc<dyn NetGate>,
+    io: Rc<dyn NetIo>,
+  ) -> Result<Rc<Self>, Error> {
     let config = RTCConfigurationBuilder::new()
       .with_certificates(options.certificates.clone())
       .with_bundle_policy(options.bundle_policy)
@@ -2880,7 +2956,7 @@ impl Peer {
     // literal.
     let mut mdns_socket = None;
     let mdns_mode = if mdns_mode == MdnsMode::Gather {
-      match bind_mdns(&interface_addresses(
+      match io.bind_mdns(&interface_addresses(
         net.and_then(|n| n.interfaces.as_deref()),
       )) {
         Ok(socket) => {
@@ -2980,6 +3056,7 @@ impl Peer {
         restart_masked: false,
         checking_since: None,
         this: this.clone(),
+        io: io.clone(),
         tcp_links: HashMap::new(),
         tcp_dialing: HashMap::new(),
         next_tcp_link: 0,
@@ -2994,7 +3071,7 @@ impl Peer {
       guard,
       wake: Notify::new(),
       events_ready: Notify::new(),
-      cancel: CancelHandle::new_rc(),
+      cancel: Cancel::new(),
       closed: Cell::new(false),
       driver_started: Cell::new(false),
     });
@@ -3018,10 +3095,11 @@ impl Peer {
   /// connection (`failed`, then closed) and becomes an `OperationError`.
   fn guarded<T>(
     &self,
-    f: impl FnOnce(&mut Core) -> Result<T, WebRtcError>,
-  ) -> Result<T, WebRtcError> {
+    f: impl FnOnce(&mut Core) -> Result<T, Error>,
+  ) -> Result<T, Error> {
     if self.closed.get() {
-      return Err(WebRtcError::InvalidState(
+      return Err(Error::new(
+        ErrorKind::InvalidState,
         "RTCPeerConnection is closed".to_string(),
       ));
     }
@@ -3032,7 +3110,8 @@ impl Peer {
       Ok(r) => r,
       Err(_) => {
         self.poison();
-        Err(WebRtcError::Operation(
+        Err(Error::new(
+          ErrorKind::Operation,
           "the WebRTC engine failed; the connection is closed".to_string(),
         ))
       }
@@ -3072,7 +3151,7 @@ impl Peer {
   pub fn create_offer(
     self: &Rc<Self>,
     ice_restart: bool,
-  ) -> Result<String, WebRtcError> {
+  ) -> Result<String, Error> {
     let sdp = self.guarded(|core| {
       if ice_restart {
         core.pc.restart_ice();
@@ -3123,7 +3202,7 @@ impl Peer {
 
   /// The engine's answer without the payload formats the remote offer did
   /// not list (DENEXT.md item 565, [`answer_with_offered_formats`]).
-  pub fn create_answer(&self) -> Result<String, WebRtcError> {
+  pub fn create_answer(&self) -> Result<String, Error> {
     self.guarded(|core| {
       let created = core.pc.create_answer(None).map_err(rtc_err)?.sdp;
       let signalled = match core.pc.remote_description() {
@@ -3141,16 +3220,17 @@ impl Peer {
   fn description(
     kind: &str,
     sdp: String,
-  ) -> Result<RTCSessionDescription, WebRtcError> {
+  ) -> Result<RTCSessionDescription, Error> {
     match kind {
       "offer" => RTCSessionDescription::offer(sdp),
       "answer" => RTCSessionDescription::answer(sdp),
       "pranswer" => RTCSessionDescription::pranswer(sdp),
       "rollback" => RTCSessionDescription::rollback(None),
       other => {
-        return Err(WebRtcError::Type(format!(
-          "'{other}' is not a valid RTCSdpType"
-        )));
+        return Err(Error::new(
+          ErrorKind::Type,
+          format!("'{other}' is not a valid RTCSdpType"),
+        ));
       }
     }
     .map_err(rtc_err)
@@ -3160,7 +3240,7 @@ impl Peer {
     self: &Rc<Self>,
     kind: &str,
     sdp: String,
-  ) -> Result<(), WebRtcError> {
+  ) -> Result<(), Error> {
     check_sdp_size(kind, &sdp)?;
     // The answer `create_answer` handed out: the engine compares it with the
     // one it made (DENEXT.md item 565).
@@ -3186,7 +3266,7 @@ impl Peer {
         // JSEP: an offer or answer other than the last one created.
         RtcError::ErrSDPDoesNotMatchOffer
         | RtcError::ErrSDPDoesNotMatchAnswer => {
-          WebRtcError::InvalidModification(e.to_string())
+          Error::new(ErrorKind::InvalidModification, e.to_string())
         }
         e => description_err(e),
       })?;
@@ -3241,7 +3321,7 @@ impl Peer {
     self: &Rc<Self>,
     kind: &str,
     sdp: String,
-  ) -> Result<(), WebRtcError> {
+  ) -> Result<(), Error> {
     check_sdp_size(kind, &sdp)?;
     let mut kept = String::with_capacity(sdp.len());
     let mut simulcast_lines = Vec::new();
@@ -3320,8 +3400,26 @@ impl Peer {
         match classify_remote_candidate(value, tcp, mdns)? {
           RemoteCandidate::Ignore => continue,
           RemoteCandidate::Active => unchecked = true,
-          RemoteCandidate::Udp(addr) | RemoteCandidate::Tcp(addr) => {
-            self.guard.connect(addr).map_err(WebRtcError::Permission)?;
+          RemoteCandidate::Udp(addr) => {
+            self
+              .guard
+              .check(&Reach::connect(
+                ReachKind::RemoteCandidate,
+                Proto::Udp,
+                addr,
+              ))
+              .map_err(Error::not_capable)?;
+            checked.push(addr);
+          }
+          RemoteCandidate::Tcp(addr) => {
+            self
+              .guard
+              .check(&Reach::connect(
+                ReachKind::RemoteCandidate,
+                Proto::Tcp,
+                addr,
+              ))
+              .map_err(Error::not_capable)?;
             checked.push(addr);
           }
           RemoteCandidate::Mdns => {
@@ -3372,7 +3470,7 @@ impl Peer {
     sdp_mid: Option<String>,
     sdp_m_line_index: Option<u16>,
     username_fragment: Option<String>,
-  ) -> Result<(), WebRtcError> {
+  ) -> Result<(), Error> {
     if candidate.trim().is_empty() {
       // End-of-candidates: the engine checks the media section and the
       // usernameFragment and marks the remote description; then the
@@ -3407,10 +3505,14 @@ impl Peer {
         }
         None
       }
-      RemoteCandidate::Udp(addr) | RemoteCandidate::Tcp(addr) => Some(addr),
+      RemoteCandidate::Udp(addr) => Some((addr, Proto::Udp)),
+      RemoteCandidate::Tcp(addr) => Some((addr, Proto::Tcp)),
     };
-    if let Some(addr) = addr {
-      self.guard.connect(addr).map_err(WebRtcError::Permission)?;
+    if let Some((addr, proto)) = addr {
+      self
+        .guard
+        .check(&Reach::connect(ReachKind::RemoteCandidate, proto, addr))
+        .map_err(Error::not_capable)?;
     }
     self.guarded(|core| {
       core
@@ -3425,7 +3527,7 @@ impl Peer {
         })
         .map_err(rtc_err)?;
       match addr {
-        Some(addr) => core.mark_allowed(addr),
+        Some((addr, _)) => core.mark_allowed(addr),
         None => core.remote_known = true,
       }
       Ok(())
@@ -3440,7 +3542,7 @@ impl Peer {
     self: &Rc<Self>,
     label: &str,
     init: RTCDataChannelInit,
-  ) -> Result<(u32, Option<u16>), WebRtcError> {
+  ) -> Result<(u32, Option<u16>), Error> {
     let created = self.guarded(|core| {
       let channel = core
         .pc
@@ -3479,18 +3581,18 @@ impl Peer {
     handle: u32,
     text: bool,
     data: &[u8],
-  ) -> Result<u32, WebRtcError> {
+  ) -> Result<u32, Error> {
     let buffered = self.guarded(|core| {
       let Some(mut channel) = core.pc.data_channel(handle as RTCDataChannelId)
       else {
-        return Err(WebRtcError::InvalidState(
+        return Err(Error::new(ErrorKind::InvalidState,
           "RTCDataChannel is closed".to_string(),
         ));
       };
       let now = Instant::now();
       let sent = if text {
         let s = std::str::from_utf8(data)
-          .map_err(|e| WebRtcError::Type(e.to_string()))?;
+          .map_err(|e| Error::new(ErrorKind::Type, e.to_string()))?;
         channel.send_text(now, s)
       } else {
         channel.send(now, BytesMut::from(data))
@@ -3500,7 +3602,7 @@ impl Peer {
         // W3C: a message over the SCTP transport's maxMessageSize is a
         // TypeError; a channel that isn't open an InvalidStateError.
         Err(RtcError::ErrOutboundPacketTooLarge) => {
-          return Err(WebRtcError::Type(format!(
+          return Err(Error::new(ErrorKind::Type, format!(
             "The message ({} bytes) is larger than the connection's maxMessageSize",
             data.len()
           )));
@@ -3508,7 +3610,7 @@ impl Peer {
         Err(
           e @ (RtcError::ErrDataChannelNotOpen | RtcError::ErrDataChannelClosed),
         ) => {
-          return Err(WebRtcError::InvalidState(e.to_string()));
+          return Err(Error::new(ErrorKind::InvalidState, e.to_string()));
         }
         Err(e) => return Err(rtc_err(e)),
       }
@@ -3652,7 +3754,7 @@ impl Peer {
   pub fn stats(
     &self,
     selector: Option<(u32, bool)>,
-  ) -> Result<Vec<serde_json::Value>, WebRtcError> {
+  ) -> Result<Vec<serde_json::Value>, Error> {
     self.guarded(|core| {
       let selector = match selector {
         None => StatsSelector::None,
@@ -3709,10 +3811,10 @@ impl Peer {
 
   /// Runs a media operation on the engine (media.rs), then lets the driver
   /// flush what it produced.
-  pub fn media<T>(
+  pub(crate) fn media<T>(
     &self,
-    f: impl FnOnce(&mut Core) -> Result<T, WebRtcError>,
-  ) -> Result<T, WebRtcError> {
+    f: impl FnOnce(&mut Core) -> Result<T, Error>,
+  ) -> Result<T, Error> {
     let out = self.guarded(f)?;
     self.events_ready.notify_one();
     self.poke();
@@ -3836,13 +3938,11 @@ impl Peer {
     let recv_tx = core.recv_tx.clone();
     drop(core);
     let (r, w) = stream.into_split();
-    deno_core::unsync::spawn(
+    crate::rt::spawn(
       read_ice_tcp(r, local, remote, id, decoder, first, recv_tx)
         .or_cancel(self.cancel.clone()),
     );
-    deno_core::unsync::spawn(
-      write_ice_tcp(w, rx).or_cancel(self.cancel.clone()),
-    );
+    crate::rt::spawn(write_ice_tcp(w, rx).or_cancel(self.cancel.clone()));
     self.ensure_driver();
     self.poke();
   }
@@ -3856,7 +3956,7 @@ impl Peer {
     };
     let peer = self.clone();
     let cancel = self.cancel.clone();
-    deno_core::unsync::spawn(async move {
+    crate::rt::spawn(async move {
       let _ = run_driver(peer, rx).or_cancel(cancel).await;
     });
   }
@@ -3909,7 +4009,7 @@ impl Peer {
     for spec in specs {
       let peer = self.clone();
       let cancel = self.cancel.clone();
-      deno_core::unsync::spawn(async move {
+      crate::rt::spawn(async move {
         let _ = add_server(peer, spec).or_cancel(cancel).await;
       });
     }
@@ -3938,15 +4038,20 @@ impl Peer {
             planned.push((e.socket.clone(), e.bound, e.hosts.clone(), false));
           }
         }
-        None => match crate::net::bind_plan(&opts, &*self.guard) {
+        None => match crate::net::bind_plan(&opts, &*self.guard, Proto::Udp) {
           Ok((plan, notes)) => {
             for note in notes {
               core.report_error("", None, ERROR_CODE_UNREACHABLE, note);
             }
             for (bind, hosts) in plan {
               let socket = match opts.port_range {
-                Some(range) => crate::net::bind_in_range(bind, range),
-                None => bind_udp(SocketAddr::new(bind, 0)),
+                Some(range) => {
+                  crate::net::bind_in_range(&*core.io, bind, range)
+                }
+                None => {
+                  let addr = SocketAddr::new(bind, 0);
+                  core.io.bind_udp(addr, UdpOpts::for_addr(addr))
+                }
               };
               let socket = match socket {
                 Ok(s) => Rc::new(EcnUdpSocket::new(s)),
@@ -4005,7 +4110,7 @@ impl Peer {
     for spec in specs {
       let peer = self.clone();
       let cancel = self.cancel.clone();
-      deno_core::unsync::spawn(async move {
+      crate::rt::spawn(async move {
         let _ = add_server(peer, spec).or_cancel(cancel).await;
       });
     }
@@ -4030,40 +4135,12 @@ fn published_hosts(hosts: &[IpAddr], gather_names: bool) -> Vec<IpAddr> {
 
 /// Dials a remote passive ICE-TCP candidate, from `bind` when given.
 async fn connect_tcp(
+  io: &dyn NetIo,
   bind: Option<IpAddr>,
   to: SocketAddr,
 ) -> std::io::Result<tokio::net::TcpStream> {
-  // denext: from the kernel sandbox's broker when this process's sockets
-  // are routed
-  if deno_net_route::route().is_some() {
-    let request = deno_net_route::TcpConnect {
-      addr: to,
-      host: None,
-      local: bind
-        .filter(|ip| ip.is_ipv4() == to.is_ipv4())
-        .map(|ip| SocketAddr::new(ip, 0)),
-    };
-    let stream = tokio::task::spawn_blocking(move || {
-      deno_net_route::connect_tcp(&request)
-    })
-    .await
-    .map_err(std::io::Error::other)?
-    .ok_or_else(|| {
-      std::io::Error::other("the kernel sandbox's network route is gone")
-    })??;
-    let stream = tokio::net::TcpStream::from_std(stream)?;
-    let _ = stream.set_nodelay(true);
-    return Ok(stream);
-  }
-  let socket = if to.is_ipv4() {
-    tokio::net::TcpSocket::new_v4()?
-  } else {
-    tokio::net::TcpSocket::new_v6()?
-  };
-  if let Some(ip) = bind.filter(|ip| ip.is_ipv4() == to.is_ipv4()) {
-    socket.bind(SocketAddr::new(ip, 0))?;
-  }
-  let stream = socket.connect(to).await?;
+  let bind = bind.filter(|ip| ip.is_ipv4() == to.is_ipv4());
+  let stream = io.connect_tcp(bind, to, None).await?;
   let _ = stream.set_nodelay(true);
   Ok(stream)
 }
@@ -4137,7 +4214,7 @@ fn spawn_udp_reader(
   socket: Rc<EcnUdpSocket>,
   local: SocketAddr,
   tx: mpsc::Sender<Datagram>,
-  cancel: Rc<CancelHandle>,
+  cancel: Cancel,
 ) {
   spawn_udp_reader_via(socket, local, tx, cancel, Via::Socket);
 }
@@ -4146,10 +4223,10 @@ fn spawn_udp_reader_via(
   socket: Rc<EcnUdpSocket>,
   local: SocketAddr,
   tx: mpsc::Sender<Datagram>,
-  cancel: Rc<CancelHandle>,
+  cancel: Cancel,
   via: Via,
 ) {
-  deno_core::unsync::spawn(
+  crate::rt::spawn(
     async move {
       let mut buf = vec![0u8; RECV_BUFFER_SIZE];
       loop {
@@ -4255,9 +4332,9 @@ async fn connect_stream(
   server: SocketAddr,
   index: usize,
 ) -> Result<(mpsc::UnboundedSender<Vec<u8>>, SocketAddr), String> {
-  // denext: from the kernel sandbox's broker when this process's sockets
-  // are routed
-  let tcp = deno_net::routed::connect_tcp_stream(server, Some(&spec.host))
+  let io = peer.core.borrow().io.clone();
+  let tcp = io
+    .connect_tcp(None, server, Some(&spec.host))
     .await
     .map_err(|e| format!("Could not connect to {}: {e}", spec.url))?;
   let _ = tcp.set_nodelay(true);
@@ -4287,17 +4364,17 @@ async fn connect_stream(
         .await
         .map_err(|e| format!("TLS handshake with {} failed: {e}", spec.url))?;
       let (r, w) = stream.into_split();
-      deno_core::unsync::spawn(
+      crate::rt::spawn(
         read_stream(r, local, server, index, recv_tx).or_cancel(cancel.clone()),
       );
-      deno_core::unsync::spawn(write_stream(w, writer_rx).or_cancel(cancel));
+      crate::rt::spawn(write_stream(w, writer_rx).or_cancel(cancel));
     }
     _ => {
       let (r, w) = tcp.into_split();
-      deno_core::unsync::spawn(
+      crate::rt::spawn(
         read_stream(r, local, server, index, recv_tx).or_cancel(cancel.clone()),
       );
-      deno_core::unsync::spawn(write_stream(w, writer_rx).or_cancel(cancel));
+      crate::rt::spawn(write_stream(w, writer_rx).or_cancel(cancel));
     }
   }
   Ok((writer_tx, local))
@@ -4314,16 +4391,15 @@ async fn add_server(peer: Rc<Peer>, spec: IceServerSpec) {
     drop(core);
     peer.poke();
   };
-  let resolved: Vec<SocketAddr> =
-    // denext: resolved by the kernel sandbox's broker when this process's
-    // sockets are routed
-    match deno_net::resolve_addr::resolve_addr(&spec.host, spec.port).await {
-      Ok(addrs) => addrs.collect(),
-      Err(e) => {
-        finish(&peer, Some(format!("Could not resolve {}: {e}", spec.host)));
-        return;
-      }
-    };
+  let io = peer.core.borrow().io.clone();
+  let resolved: Vec<SocketAddr> = match io.resolve(&spec.host, spec.port).await
+  {
+    Ok(addrs) => addrs,
+    Err(e) => {
+      finish(&peer, Some(format!("Could not resolve {}: {e}", spec.host)));
+      return;
+    }
+  };
   // A family the connection has a socket for (UDP), or any (TCP/TLS).
   let server = {
     let core = peer.core.borrow();
@@ -4348,7 +4424,16 @@ async fn add_server(peer: Rc<Peer>, spec: IceServerSpec) {
   };
   // The URL's host was checked by the constructor; the address it resolved
   // to must not be denied either.
-  if let Err(message) = peer.guard.connect(server) {
+  let proto = match spec.transport {
+    ServerTransport::Udp => Proto::Udp,
+    ServerTransport::Tcp => Proto::Tcp,
+    ServerTransport::Tls => Proto::Tls,
+  };
+  let reach = Reach {
+    resolved_from: Some(spec.host.clone()),
+    ..Reach::connect(ReachKind::IceServerResolved, proto, server)
+  };
+  if let Err(message) = peer.guard.check(&reach) {
     finish(&peer, Some(message));
     return;
   }
@@ -4553,7 +4638,7 @@ impl Core {
   /// addresses; returns its index.
   pub(crate) fn add_endpoint_for_test(
     &mut self,
-    socket: UdpSocket,
+    socket: tokio::net::UdpSocket,
     hosts: Vec<IpAddr>,
   ) -> usize {
     let bound = socket.local_addr().unwrap();

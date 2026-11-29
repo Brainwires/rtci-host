@@ -22,8 +22,8 @@ use std::time::Instant;
 use bytes::Bytes;
 use rtci::rtp::packetizer::Depacketizer;
 
-use crate::WebRtcError;
 use crate::encoded_frames::FrameAssembler;
+use crate::error::Error;
 use crate::peer::Core;
 use crate::peer::JsEvent;
 
@@ -81,7 +81,7 @@ impl Core {
     &mut self,
     key: u32,
     on: bool,
-  ) -> Result<(), WebRtcError> {
+  ) -> Result<(), Error> {
     self.index_of(key)?;
     if on {
       self.sinks.assemblers.entry(key).or_insert(None);

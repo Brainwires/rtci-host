@@ -1,0 +1,37 @@
+[package]
+name = "rtci-host"
+version = "0.1.0"
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+description = "The host I/O around the sans-I/O rtci WebRTC engine: sockets, timers, STUN/TURN clients, ICE-TCP, mDNS and media, behind a permission gate and a socket factory"
+keywords = ["webrtc", "ice", "dtls", "sctp", "rtp"]
+categories = ["network-programming", "multimedia"]
+include = ["src/**/*", "README.md", "CHANGELOG.md", "LICENSE-*"]
+
+[dependencies]
+aws-lc-rs.workspace = true
+bytes.workspace = true
+deno_unsync.workspace = true
+log.workspace = true
+netif.workspace = true
+quinn-udp.workspace = true
+rtci.workspace = true
+rustls.workspace = true
+rustls-tokio-stream.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Networking_WinSock"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros"] }
