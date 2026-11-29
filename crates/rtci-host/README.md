@@ -146,9 +146,17 @@ The peer's end is the front end's to pass on: `add_ice_candidate` with an
 empty candidate (what `addIceCandidate()`, `addIceCandidate(null)` and
 `{candidate: ""}` mean), or `a=end-of-candidates` in a remote description.
 A remote description without `a=ice-options:trickle` counts as one too.
-ICE reports `failed` only with both ends signalled (W3C webrtc-pc 5.6.4,
-rtci 0.3); before that a lost or never found path is `disconnected`, and
-the application restarts ICE or closes on its own timer.
+With both ends signalled, ICE reports `failed` once the check list is
+exhausted (W3C webrtc-pc 5.6.4, rtci 0.3).
+
+**A departure from rtci's default:** the host also reaches `failed` when
+the peer's end-of-candidates never arrives, once the engine's RFC 8863
+peer-reflexive wait (PAC timer, 39.5 s by default) runs out
+(`with_ice_failed_without_end_of_candidates(true)`). That is what Chrome,
+Safari and Firefox do, and what applications written against them expect:
+the common `if (e.candidate) pc.addIceCandidate(e.candidate)` never relays
+the `null` candidate, and on rtci's default such a connection would stay
+`disconnected` for ever.
 
 ## Threading
 
@@ -165,6 +173,21 @@ gate refusal). Each front end maps it to its own error classes.
 ## Status
 
 Pre-1.0 and not externally audited. Tested with `rtci` 0.3.
+
+## Bundled media
+
+`src/fake_media/*.bin` (about 234 KB in all) are the clips the fake capture
+devices send. `generate.sh` made every one of them from FFmpeg's own
+synthetic sources, with no third-party footage or audio: video is one second
+of the `testsrc2` test card (640x480, 30 fps), audio one second of a 400 Hz
+sine tone (600 Hz on the stereo clip's right channel). Encoders: libvpx
+(VP8, VP9), libaom (AV1), libx264 (H.264 baseline), libx265 (H.265), libopus
+(Opus) and FFmpeg's own G.711 mu-law / A-law and G.722 encoders; `pack.py`
+re-frames the output. They are covered by this crate's licence like the rest
+of the source. An encoder's licence does not extend to the bitstreams it
+produces, and no patent licence is granted for decoding or encoding H.264 or
+H.265: the crate only replays these short bitstreams to a peer in tests and
+fake capture; it contains no codec implementation.
 
 ## License
 
