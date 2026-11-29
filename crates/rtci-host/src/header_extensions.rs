@@ -98,14 +98,24 @@ pub fn audio_level_payload(level: u8) -> Bytes {
 
 /// The 16-byte abs-capture-time payload for a frame captured now: the NTP
 /// timestamp (UQ32.32) and an estimated capture clock offset (Q32.32) of 0.
-pub fn abs_capture_time_payload(now: SystemTime) -> Bytes {
+///
+/// `None` in the two seconds around the end of a month, where a positive
+/// leap second could fall (RFC 7164 section 5: "generating or using NTP
+/// timestamps during the entire last second of a day on which a positive
+/// leap second has been scheduled SHOULD be avoided"; section 5.1 lets a
+/// sender assume one at the end of every month): the frame goes without
+/// the element, as rtci 0.4's `write_rtp_with_capture_time` leaves it out.
+pub fn abs_capture_time_payload(now: SystemTime) -> Option<Bytes> {
   let since = now.duration_since(UNIX_EPOCH).unwrap_or_default();
   let seconds = since.as_secs().wrapping_add(NTP_UNIX_OFFSET_SECS);
   let fraction = ((since.subsec_nanos() as u64) << 32) / 1_000_000_000;
   let ntp = (seconds << 32) | (fraction & 0xFFFF_FFFF);
+  if rtci::shared::time::near_leap_second(ntp) {
+    return None;
+  }
   let mut out = [0u8; 16];
   out[..8].copy_from_slice(&ntp.to_be_bytes());
-  Bytes::copy_from_slice(&out)
+  Some(Bytes::copy_from_slice(&out))
 }
 
 #[cfg(test)]
@@ -137,11 +147,31 @@ mod tests {
   #[test]
   fn abs_capture_time_is_ntp_with_a_zero_offset() {
     let t = UNIX_EPOCH + std::time::Duration::from_millis(1500);
-    let payload = abs_capture_time_payload(t);
+    let payload = abs_capture_time_payload(t).unwrap();
     assert_eq!(payload.len(), 16);
     let ntp = u64::from_be_bytes(payload[..8].try_into().unwrap());
     assert_eq!(ntp >> 32, NTP_UNIX_OFFSET_SECS + 1);
     assert_eq!(ntp & 0xFFFF_FFFF, 1 << 31);
     assert_eq!(&payload[8..], &[0u8; 8]);
+  }
+
+  // RFC 7164 section 5: none in the last second of a month or the one
+  // after (2026-01-31 23:59:59 and 2026-02-01 00:00:00 UTC); either side of
+  // them, one.
+  #[test]
+  fn no_abs_capture_time_around_the_end_of_a_month() {
+    let midnight = UNIX_EPOCH + std::time::Duration::from_secs(1_769_904_000);
+    let at = |offset_ms: i64| {
+      let t = if offset_ms < 0 {
+        midnight - std::time::Duration::from_millis(offset_ms.unsigned_abs())
+      } else {
+        midnight + std::time::Duration::from_millis(offset_ms as u64)
+      };
+      abs_capture_time_payload(t)
+    };
+    assert!(at(-1500).is_some());
+    assert!(at(-500).is_none());
+    assert!(at(500).is_none());
+    assert!(at(1500).is_some());
   }
 }

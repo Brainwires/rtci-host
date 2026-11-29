@@ -2655,10 +2655,10 @@ impl Core {
     }
     if let Some(id) = capture_id
       && let Some(first) = packets.first_mut()
-    {
-      let payload = crate::header_extensions::abs_capture_time_payload(
+      && let Some(payload) = crate::header_extensions::abs_capture_time_payload(
         std::time::SystemTime::now(),
-      );
+      )
+    {
       let _ = first.header.set_extension(id, payload);
     }
     let mut sent = false;
