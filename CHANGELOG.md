@@ -7,57 +7,21 @@ may break).
 
 ## [Unreleased]
 
-### rtci-ffi (unpublished)
+### 0.3.0
 
 #### Changed
 
-- Built on `rtci-host` 0.2 (`rtci` 0.4): the engine's 0.4 behaviour and
-  the datagram-too-big reports (0.2.0, below) reach the library unchanged. The
-  library's version, and so `buildId()` (`rtci-ffi/0.1.0`), is unchanged:
-  no call or event of its ABI changed.
-- Every value crosses in a buffer the caller provides, so the shim runs
-  under `--allow-ffi=<the library>`: results go to an `(out, cap)` pair and
-  the call returns their length (`takeResult` for one that didn't fit),
-  `dcSend` takes the bytes and their length, `drain(out, cap)` fills a buffer
-  sized by the new `drainSize(maxBytes)`, `lastError` and `buildId` write to
-  a buffer too, and `generateCertificate` / `networkCreate` resolve to the
-  length of the JSON they wrote. No call returns a `JsString` / `JsVec` or
-  takes a `JsSlice` (dodo-bindgen reads those through `Deno.UnsafePointer*`,
-  which only a bare `--allow-ffi` permits).
-- Media (B3): transceivers, senders, receivers, encoded frames and RTP,
-  fake capture frames, DTMF, key-frame requests and the encoded-transform
-  switches, as `Engine` calls over rtci-host's `Peer` media methods
-  (`pcAddTransceiver` ... `receiverTransform`); the shim implements every
-  media op over them and installs `navigator.mediaDevices` and the
-  media-device classes on the window's global.
-- Workers (B4): `Engine.shared` hands out handles on one process-wide
-  engine thread; each handle (a sink) has its own event queue and waker, its
-  own permission gate and its own resources. The shim takes the shared engine
-  by default (`engine: "own"` for a realm's own), loads in a worker with
-  `import "./js/auto.ts"`, transfers an `RTCDataChannel` through `postMessage`
-  on `Worker`, `MessagePort` and the worker scope (the vendored
-  `05_transfer.js` steps, a token with a `MessagePort`), serializes encoded
-  frames and certificates the same way, delivers `rtctransform` in a worker,
-  and installs the encoded-transform and SFrame globals.
-- A standalone `RTCIceTransport`: `iceCreate`, `iceLocalParameters`,
-  `iceGather`, `iceStart`, `iceAddRemoteCandidate`, `iceSelectedPair`,
-  `iceStop` over rtci-host's `IceTransport`, its events on its handle; the
-  shim implements the `ice_*` ops, so every op the factories call exists.
-- The shim (`js/`) reads results through `engine_abi.ts` and picks how the
-  engine wakes it (`wake: "auto"`, the default): the thread-safe callback
-  under a bare `--allow-ffi`, polling under a scoped one (a
-  `Deno.UnsafeCallback` needs the bare grant). `api.wake` says which.
-- The gate is rtci-host's `AskGate`: the engine waits for the shim's
-  `gateAnswer` (10 s, then a refusal) instead of refusing an address the
-  shim hasn't answered yet. The `gaterequest` event keeps its shape.
-- `pcCreate` fails with InvalidStateError before `gateAttach()`, and no
-  longer asks for the ICE servers itself (the engine asks when it uses them;
-  a refusal is an `icecandidateerror`). `pcSetIceServers` likewise.
-- `pcSetRemoteDescription` and `pcAddIceCandidate` return an operation id;
-  the outcome is the connection's `opdone` event.
-- `networkCreate` is asynchronous: a Promise of `{"network": handle}` or
-  `{"error": code, "message"}`, its binds waiting for the gate.
-- `gateAttach` returns 0 or an error code.
+- Built on `rtci` 0.5 (`rtci = "0.5"`). No rtci-host code changed: rtci 0.5's
+  two breaking API changes (the `RTCCertificate` struct's new `origin` field,
+  the `RolledBack` variant of `RTCLocalCandidatesNeededReason`) are not used
+  here. rtci 0.5's changed defaults reach a host unchanged, among them engine
+  gathering starting at the first local description (as browsers do), TURN
+  allocating per interface, rollback releasing allocations, DTLS 1.2 preferring
+  AEAD and refusing MD5 / SHA-1 chains, data channels sharing the media
+  congestion estimate, and one question per mDNS query. The rtci 0.5.0 release
+  notes list each with the setting for the 0.4 form.
+- `rtci-ffi` (the foreign-function library over rtci-host) now lives in its own
+  repository, https://github.com/Brainwires/rtci-ffi, with its own changelog.
 
 ### 0.2.0
 
