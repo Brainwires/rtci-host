@@ -17,7 +17,7 @@ gives each `Peer` (one `RTCPeerConnection`):
 - a queue of W3C events (`JsEvent`) for the front end.
 
 It was extracted from the Denext-Deno fork's `ext/webrtc`. Two front ends use
-it: that fork's built-in extension, and `rtci-ffi`, a dynamic library for
+it: that fork's built-in extension, and [`rtci-ffi`](https://github.com/Brainwires/rtci-ffi), a dynamic library for
 runtimes that load WebRTC through FFI.
 
 ## The gate and the socket factory

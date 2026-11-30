@@ -1,8 +1,8 @@
 [workspace]
 resolver = "3"
 
-# `rtci-ffi` is the dodo-bindgen cdylib (front end B) over `rtci-host`.
-members = ["crates/rtci-host", "crates/rtci-ffi"]
+# `rtci-ffi` (front end B, a dodo-bindgen cdylib) lives in Brainwires/rtci-ffi.
+members = ["crates/rtci-host"]
 
 [workspace.package]
 authors = ["Brainwires"]
@@ -31,13 +31,3 @@ socket2 = { version = "0.5.5", features = ["all"] }
 tokio = { version = "1.53.3", features = ["rt", "net", "time", "sync", "io-util", "macros"] }
 tokio-util = "0.7.16"
 windows-sys = "0.59.0"
-webpki-roots = "1.0.2"
-
-# `rtci-ffi` catches panics at its C boundary (`ffi_guard!`) and turns them
-# into an error code; with `panic = "abort"` a panic would end the host
-# process instead. The crate refuses to build under abort.
-[profile.dev]
-panic = "unwind"
-
-[profile.release]
-panic = "unwind"

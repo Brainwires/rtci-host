@@ -17,7 +17,7 @@ that never open a socket, arm a timer or read the clock. `rtci-host` gives each
 - a queue of W3C events (`JsEvent`) for the front end.
 
 It was extracted from the Denext-Deno fork's `ext/webrtc`. Two front ends use
-it: that fork's built-in extension, and `rtci-ffi`, a dynamic library for
+it: that fork's built-in extension, and [`rtci-ffi`](https://github.com/Brainwires/rtci-ffi), a dynamic library for
 runtimes that load WebRTC through FFI.
 
 ## The gate and the socket factory
@@ -188,71 +188,16 @@ Calls fail with `rtci_host::Error { kind, message }`; `ErrorKind` names the W3C
 exception (`TypeError`, `InvalidStateError`, ..., `NotCapable` for a gate
 refusal). Each front end maps it to its own error classes.
 
-## Using WebRTC on Dodo via rtci-ffi
+## Front end B: rtci-ffi and the Dodo shim
 
-A Deno runtime without built-in WebRTC (Dodo, stock Deno) gets the W3C API from
-the `rtci-ffi` library and its JavaScript shim, `rtci_webrtc.js`
-([`js/`](js/README.md)), with no runtime changes. The same shim runs on the
-Denext-Deno fork.
-
-```ts
-import { install } from "./js/mod.ts";
-await install();
-const pc = new RTCPeerConnection();
-```
-
-```sh
-deno run --unstable-ffi \
-  --allow-ffi=/abs/path/rtci_ffi.<target>.<so|dylib|dll> \
-  --allow-read=/abs/path/rtci_ffi.<target>.<so|dylib|dll>,/abs/path/rtci_ffi.<target>.<so|dylib|dll>.sha256 \
-  --allow-net=... app.ts
-```
-
-Data channels, media (with fake capture devices), workers (one engine for
-the process), transferring a channel to a worker, encoded transforms and SFrame
-work, and so does a standalone `RTCIceTransport`
-([`js/README.md`](js/README.md) says what works and lists the differences from
-a built-in WebRTC). Workers load the shim with one line,
-`import "./js/auto.ts";`.
-
-### Security
-
-- **Built in (the Denext-Deno fork):** network access by the WebRTC engine is
-  checked against the runtime's permissions at every bind, connect, first send
-  to a new address and DNS lookup, in the same process and by the same code as
-  `Deno.connect`. Inbound datagrams from any address still reach ICE, which
-  authenticates STUN before acting on it.
-- **Library (`rtci-ffi`):**
-  - `--allow-ffi` grants that library full native rights: it can open any
-    socket, read any file, and ignore the gate. The runtime cannot contain it.
-  - The shipped library enforces the runtime's net permissions cooperatively. It
-    asks the shim before every bind, connect, DNS lookup and first send to a new
-    address, and it denies when the shim doesn't answer.
-  - This holds only for the unmodified library built from the published source.
-    Verify its checksum: a `.sha256` is published with each release, the shim
-    refuses a library whose bytes don't match it (or the `sha256` you pin in
-    code, which is stronger: a file beside the library can be replaced with it),
-    and it refuses a library whose `buildId()` doesn't match its own version.
-  - A modified library, or a script that loads the library without the shim
-    (calling `Engine` directly and never attaching a gate), gets deny-all by
-    default. But a modified library can do anything.
-  - The gate's correctness also depends on the shim's JavaScript, which runs
-    with the app's privileges. App code can call `engine.gateAnswer(…, true)`
-    itself, so the gate guards against the library reaching places the _user's
-    flags_ forbid, **not** against the app.
-- **Scope the grant:** `--allow-ffi=/abs/path/rtci_ffi.<target>.<ext>`, plus
-  `--unstable-ffi`. Every value crosses in buffers the shim owns, so the shim
-  uses only `Deno.dlopen` (checked against the library's path), symbol calls
-  (synchronous and `nonblocking`), which Deno checks nothing more for, and
-  `Deno.permissions`. Deno allows `Deno.UnsafePointer`,
-  `Deno.UnsafePointerView`, `Deno.UnsafeFnPointer` and creating a
-  `Deno.UnsafeCallback` only under a bare `--allow-ffi` (`ext/ffi` in Deno 2.9),
-  so under a scoped grant the shim polls the engine for events instead of being
-  called back (a few milliseconds of latency while connections are idle;
-  `install({ wake: "thread-safe" })` with a bare grant restores the callback). A
-  bare `--allow-ffi` lets any code in the app load any native library.
-- **Stronger isolation** (the library in a separate process under a kernel
-  policy) is out of scope here. The shim is not a sandbox.
+[`rtci-ffi`](https://github.com/Brainwires/rtci-ffi) (crates.io, with prebuilt
+libraries for each target on its GitHub releases) is `rtci-host` as a dynamic
+library for runtimes that load WebRTC through FFI. Its JavaScript shim, which
+installs the W3C API over it and answers its permission gate from
+`Deno.permissions`, lives in Dodo (`auxiliary-js/webrtc/`,
+[are-we-dodo-yet/dodo#55](https://github.com/are-we-dodo-yet/dodo/pull/55)).
+The gate is cooperative: `--allow-ffi` gives the library full native rights, so
+it keeps WebRTC within the user's flags but is not a sandbox.
 
 ## Status
 
