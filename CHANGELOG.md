@@ -9,6 +9,14 @@ may break).
 
 ### 0.3.0
 
+#### Security
+
+- `rtci` 0.5 carries security fixes that 0.4.1 does not: SCTP FORWARD TSN
+  hardening; an ICE restart into the "relay" policy no longer keeps using a host
+  or server-reflexive pair; an alternate TURN server's certificate is checked;
+  a DTLS 1.3 0-RTT to DTLS 1.2 downgrade is refused. rtci-host 0.2 pins
+  `rtci` ^0.4 and cannot receive them; upgrade to 0.3.
+
 #### Changed
 
 - Built on `rtci` 0.5 (`rtci = "0.5"`). No rtci-host code changed: rtci 0.5's
