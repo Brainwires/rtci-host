@@ -7,6 +7,36 @@ may break).
 
 ## [Unreleased]
 
+### 0.4.0
+
+A 0.x minor bump because rtci's types are in this crate's API
+(`Peer::create_data_channel` takes rtci's `RTCDataChannelInit`).
+
+#### Security
+
+- `rtci` 0.6 carries security fixes that 0.5 does not: SCTP paths whose cost a
+  peer could make grow with the association's state (out-of-order fragments,
+  TSNs above a gap, stream reset requests, FORWARD TSN, SACK processing and
+  nine more) now cost what the input costs; junk or repeated DTLS handshake
+  fragments no longer lock the genuine handshake message out; a replayed ICE
+  success response no longer keeps a path alive. rtci-host 0.3 requires
+  `rtci` ^0.5 and cannot receive them; upgrade to 0.4.
+
+#### Changed
+
+- Built on `rtci` 0.6 (`rtci = "0.6"`). No rtci-host code changed: rtci 0.6's
+  breaking changes are all in `rtci-stream-driver`, which this crate doesn't
+  use. Its changed defaults reach a host unchanged and are kept, since each is
+  what libwebrtc does:
+  - a data channel this side creates opens once its DATA_CHANNEL_OPEN is sent,
+    a round trip before the peer's ACK, and DCEP messages no longer count in
+    `bufferedAmount`;
+  - VP8 frames are packed without regard to partition boundaries;
+  - SCTP asks for an immediate SACK on the last DATA before a stream reset.
+  On AArch64, SRTP and DTLS use the CPU's AES instructions with no
+  configuration. The rtci 0.6.0 release notes list each default with the
+  setting that restores the 0.5 form.
+
 ### 0.3.0
 
 #### Security
