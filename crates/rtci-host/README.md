@@ -190,7 +190,7 @@ gate refusal). Each front end maps it to its own error classes.
 
 ## Status
 
-Pre-1.0 and not externally audited. Tested with `rtci` 0.4.
+Pre-1.0 and not externally audited. Tested with `rtci` 0.6.
 
 ## Bundled media
 
