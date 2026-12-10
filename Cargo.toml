@@ -22,7 +22,7 @@ libc = "0.2.191"
 log = "0.4.33"
 netif = "0.1.6"
 quinn-udp = { version = "0.5.16", default-features = false }
-rtci = { version = "0.7", default-features = false, features = ["crypto-aws-lc-rs"] }
+rtci = { version = "0.8", default-features = false, features = ["crypto-aws-lc-rs"] }
 rustls = { version = "0.23.46", default-features = false, features = ["logging", "std", "tls12", "aws_lc_rs"] }
 rustls-tokio-stream = "0.8.0"
 serde = { version = "1.0.228", features = ["derive"] }

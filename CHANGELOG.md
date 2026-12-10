@@ -7,6 +7,20 @@ may break).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-10
+
+A 0.x minor bump because rtci's types are in this crate's API
+(`Peer::create_data_channel` takes rtci's `RTCDataChannelInit`).
+
+### Changed
+
+- Built on `rtci` 0.8 (`rtci = "0.8"`). Zero breaking changes from `rtci` 0.7 —
+  no `rtci-host` code or public API changed.
+- Picks up `rtci` 0.8's additive capabilities: SDP-less `DirectApi`, GCC
+  Trendline estimator, L4S Prague ECN controller, Chrome RTP header extensions
+  (`playout-delay`, `video-content-type`, `color-space`, `video-timing`),
+  and RFC 9725 WHIP/WHEP / production-hardened TURN support.
+
 ## [0.5.0] - 2026-12-10
 
 A 0.x minor bump because rtci's types are in this crate's API
