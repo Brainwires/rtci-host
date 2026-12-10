@@ -550,7 +550,8 @@ mod tests {
         id: 2,
         payload: Bytes::from(abs),
       },
-    ];
+    ]
+    .into();
     let f = a
       .push(&h, &Bytes::from_static(&[0xf8, 0xff, 0xfe]))
       .unwrap();

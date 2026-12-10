@@ -7,6 +7,24 @@ may break).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-10
+
+A 0.x minor bump because rtci's types are in this crate's API
+(`Peer::create_data_channel` takes rtci's `RTCDataChannelInit`).
+
+### Changed
+
+- Built on `rtci` 0.7 (`rtci = "0.7"`). Updated for `rtci` 0.7's two breaking
+  type changes that touch this crate: `MediaStreamTrackId` is now an `Arc<str>`
+  newtype rather than a `String` alias, and `rtci_rtp::Header::extensions` is
+  now the inline `Extensions` container rather than `Vec<Extension>`. No public
+  API of `rtci-host` changed.
+- Inherits `rtci` 0.7's idle-memory and packet-path work directly (~76% lower
+  idle per-peer memory footprint, ~73% faster DTLS 1.3 + hybrid post-quantum
+  `X25519MLKEM768` setup, deferred default media interceptor chain construction
+  until first media activity, and in-place / zero-allocation DTLS, SRTP, SCTP,
+  ICE, and RTCP hot paths).
+
 ## [0.4.0] - 2026-12-01
 
 A 0.x minor bump because rtci's types are in this crate's API

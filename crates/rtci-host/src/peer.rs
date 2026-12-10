@@ -2664,7 +2664,7 @@ impl Core {
         RTCPeerConnectionEvent::OnTrack(RTCTrackEvent::OnOpen(init)) => {
           let index: usize = init.receiver_id.into();
           if let Some(key) = self.key_for_receiver_index(index) {
-            self.media.track_keys.insert(init.track_id.clone(), key);
+            self.media.track_keys.insert(init.track_id.to_string(), key);
           }
         }
         // The engine took a datagram-too-big report (`datagram_too_big`):

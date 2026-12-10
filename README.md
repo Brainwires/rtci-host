@@ -201,7 +201,7 @@ it keeps WebRTC within the user's flags but is not a sandbox.
 
 ## Status
 
-Pre-1.0 and not externally audited. Tested with `rtci` 0.6.
+Pre-1.0 and not externally audited. Tested with `rtci` 0.7.
 
 ## License
 
