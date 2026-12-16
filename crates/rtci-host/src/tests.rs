@@ -160,10 +160,7 @@ async fn connect(
 }
 
 fn reliable() -> RTCDataChannelInit {
-  RTCDataChannelInit {
-    ordered: true,
-    ..Default::default()
-  }
+  RTCDataChannelInit::new().with_ordered(true)
 }
 
 fn messages(events: &[JsEvent]) -> Vec<(bool, Vec<u8>)> {
@@ -287,11 +284,11 @@ async fn loopback_large_and_ordered_messages() {
 
 #[tokio::test]
 async fn loopback_unordered_unreliable_channel() {
-  let (a, b, id, _ea, mut eb) = connect(RTCDataChannelInit {
-    ordered: false,
-    max_retransmits: Some(0),
-    ..Default::default()
-  })
+  let (a, b, id, _ea, mut eb) = connect(
+    RTCDataChannelInit::new()
+      .with_ordered(false)
+      .with_max_retransmits(0),
+  )
   .await;
   let remote = eb
     .iter()

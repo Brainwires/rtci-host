@@ -7,6 +7,19 @@ may break).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-16
+
+A 0.x minor bump because `rtci`'s types are in this crate's API.
+
+### Changed
+
+- Built on `rtci` 1.0 (`rtci = "1.0"`): updated for the 1.0 builder APIs
+  (`RTCDataChannelInit::new()`, `RTCCertificateParams`, `RTCRtpTransceiverInit::sendrecv()`,
+  grouped `SettingEngineBuilder` sub-builders, `rtci::Error`, `rtci::interceptor::Error`).
+- Disabled RFC 3550 §8.2 RTCP SSRC collision resolution on incoming Receiver/Extended Reports
+  (`options.rtcp_ssrc_collision_detection = false`) for LiveKit / Chrome SFU interop.
+- Raised `rustls` floor to `0.23.49`.
+
 ## [0.6.0] - 2026-12-10
 
 A 0.x minor bump because rtci's types are in this crate's API

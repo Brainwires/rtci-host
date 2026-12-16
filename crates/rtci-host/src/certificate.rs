@@ -8,8 +8,8 @@ use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
-use rtci::peer_connection::certificate::CertificateParams;
 use rtci::peer_connection::certificate::RTCCertificate;
+use rtci::peer_connection::certificate::RTCCertificateParams;
 
 use crate::args::CertificateInfo;
 use crate::args::FingerprintInfo;
@@ -161,8 +161,7 @@ pub fn generate_certificate(
       )));
     }
   };
-  let params =
-    CertificateParams::new(vec!["WebRTC".to_owned()]).map_err(op_err)?;
+  let params = RTCCertificateParams::new(vec!["WebRTC".to_owned()]);
   let mut cert =
     RTCCertificate::generate_from_signing_key(params, scheme, signing_key)
       .map_err(op_err)?;

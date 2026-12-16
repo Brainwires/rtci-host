@@ -147,6 +147,13 @@ pub(crate) fn media_stack_counting(
   let mut options =
     DefaultInterceptorOptions::for_profile(media_engine.behaviour_profile());
   options.audio_level_encryption = RTCRtpHeaderExtensionEncryption::Clear;
+  // Incoming RTCP packets whose sender SSRC equals a local send SSRC never
+  // trigger RFC 3550 section 8.2 SSRC collision resolution or BYE (rtci's
+  // `Chrome` profile value of `rtcp_ssrc_collision_detection`, matching
+  // libwebrtc): WebRTC SSRCs are SDP-signalled, and SFUs such as LiveKit
+  // server v1.14.0 stamp the publisher's media SSRC as SenderSSRC in upstream
+  // Receiver Reports and Extended Reports.
+  options.rtcp_ssrc_collision_detection = false;
   let (registry, _handles) = register_default_interceptors_with_options(
     Registry::new(),
     &mut media_engine,
@@ -513,7 +520,7 @@ impl rtci::sansio::Protocol<TaggedPacket, TaggedPacket, ()> for FactorPacer {
   type Rout = TaggedPacket;
   type Wout = TaggedPacket;
   type Eout = ();
-  type Error = rtci::shared::error::Error;
+  type Error = rtci::interceptor::Error;
   type Time = Instant;
 
   fn handle_read(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
@@ -832,11 +839,10 @@ pub fn capabilities(
   let index = pc
     .add_transceiver_from_kind(
       kind_enum,
-      Some(RTCRtpTransceiverInit {
-        direction: RTCRtpTransceiverDirection::Sendrecv,
-        streams: vec![],
-        send_encodings: vec![RTCRtpEncodingParameters::default()],
-      }),
+      Some(
+        RTCRtpTransceiverInit::sendrecv()
+          .with_send_encodings(vec![RTCRtpEncodingParameters::default()]),
+      ),
     )
     .map_err(crate::peer::rtc_err)?;
   let offer = pc.create_offer(None).map_err(crate::peer::rtc_err)?;
@@ -1871,11 +1877,9 @@ impl Core {
         ..Default::default()
       });
     }
-    let init = RTCRtpTransceiverInit {
-      direction: RTCRtpTransceiverDirection::Sendrecv,
-      streams: arg.streams.clone(),
-      send_encodings: encodings.clone(),
-    };
+    let init = RTCRtpTransceiverInit::sendrecv()
+      .with_streams(arg.streams.clone())
+      .with_send_encodings(encodings.clone());
     let index = match &arg.track {
       Some(track) => {
         let stream = msid_streams(arg.streams.clone()).remove(0);

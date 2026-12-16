@@ -147,14 +147,20 @@ impl DataChannelArg {
     } else {
       None
     };
-    Ok(RTCDataChannelInit {
-      ordered: self.ordered,
-      max_packet_life_time: self.max_packet_life_time,
-      max_retransmits: self.max_retransmits,
-      protocol: self.protocol.clone(),
-      negotiated,
-      priority: self.priority,
-    })
+    let mut init = RTCDataChannelInit::new()
+      .with_ordered(self.ordered)
+      .with_protocol(self.protocol.clone())
+      .with_priority(self.priority);
+    if let Some(ms) = self.max_packet_life_time {
+      init = init.with_max_packet_life_time(ms);
+    }
+    if let Some(count) = self.max_retransmits {
+      init = init.with_max_retransmits(count);
+    }
+    if let Some(id) = negotiated {
+      init = init.with_negotiated(id);
+    }
+    Ok(init)
   }
 }
 

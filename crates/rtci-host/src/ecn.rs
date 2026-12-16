@@ -14,7 +14,7 @@
 //! option has to follow the engine's codepoint.
 //!
 //! [`supported`] says whether this platform does both, which is when a
-//! connection turns the engine's ECN on (`SettingEngineBuilder::with_ecn`):
+//! connection turns the engine's ECN on (`CongestionSettings::with_ecn`):
 //! Linux, Android, macOS, iOS and FreeBSD, and Windows where the network
 //! stack has `WSARecvMsg`. A socket whose ECN setup fails keeps the plain
 //! `recv_from` / `send_to` path (what it sends is then Not-ECT, which the

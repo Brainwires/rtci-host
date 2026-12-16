@@ -66,9 +66,8 @@ use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
-use crate::rt::Cancel;
-use crate::rt::OrCancel;
 use bytes::BytesMut;
+use rtci::Error as RtcError;
 use rtci::data_channel::RTCDataChannelId;
 use rtci::data_channel::RTCDataChannelInit;
 use rtci::data_channel::RTCDataChannelState;
@@ -104,7 +103,6 @@ use rtci::shared::EcnCodepoint;
 use rtci::shared::TaggedBytesMut;
 use rtci::shared::TransportContext;
 use rtci::shared::TransportProtocol;
-use rtci::shared::error::Error as RtcError;
 use rtci::shared::marshal::Marshal;
 use rtci::shared::tcp_framing::TcpFrameDecoder;
 use rtci::shared::tcp_framing::try_frame_packet;
@@ -136,6 +134,8 @@ use crate::net::Network;
 use crate::net::NetworkOptions;
 use crate::net_io::NetIo;
 use crate::net_io::UdpOpts;
+use crate::rt::Cancel;
+use crate::rt::OrCancel;
 
 /// The largest UDP payload read from a socket. ICE, DTLS and SCTP packets
 /// stay under the path MTU; this leaves room for jumbo frames.
@@ -1398,7 +1398,7 @@ fn is_stun(data: &[u8]) -> bool {
 }
 
 fn candidate_line(
-  candidate: rtci::shared::error::Result<rtci::ice::candidate::Candidate>,
+  candidate: rtci::ice::Result<rtci::ice::candidate::Candidate>,
 ) -> Result<String, Error> {
   let candidate = candidate.map_err(rtc_err)?;
   Ok(
@@ -3029,24 +3029,34 @@ impl Peer {
     // An ICE restart starts a new gathering phase (`regather`), so the
     // previous generation's local candidates go with the old credentials.
     let mut settings = SettingEngineBuilder::new()
-      .with_discard_local_candidates_during_ice_restart(true)
+      .ice(|ice| {
+        ice
+          .with_discard_local_candidates_during_ice_restart(true)
+          // An app that never relays the peer's end-of-candidates (the common
+          // `if (e.candidate) pc.addIceCandidate(e.candidate)`) still reaches
+          // `failed` once the RFC 8863 PAC timer runs out, as Chrome, Safari and
+          // Firefox do, instead of staying `disconnected` for ever.
+          .with_failed_without_end_of_candidates(true)
+      })
       // A new DTLS association (a peer's new `a=tls-id`, the engine's SRTP
       // re-keying) keeps the sockets this driver has: one per family, or a
       // network's shared port, which can't move to new ports (RFC 8842
       // section 5.1's new 3-tuple is left to the peer). The engine's default
       // would refuse their addresses and wait for candidates on new ports.
-      .with_dtls_new_association_on_previous_addresses(true)
-      .with_sctp_max_message_size(SctpMaxMessageSize::Bounded(
-        net
-          .and_then(|n| n.max_message_size)
-          .unwrap_or(SctpMaxMessageSize::MAX_MESSAGE_SIZE),
-      ))
+      .dtls(|dtls| dtls.with_new_association_on_previous_addresses(true))
+      .sctp(|sctp| {
+        sctp.with_max_message_size(SctpMaxMessageSize::Bounded(
+          net
+            .and_then(|n| n.max_message_size)
+            .unwrap_or(SctpMaxMessageSize::MAX_MESSAGE_SIZE),
+        ))
+      })
       // ECN (L4S): the engine marks the RTP of a stream that negotiated
       // `ack ccfb` ECT(1) and counts the codepoints datagrams arrive with,
       // which the UDP sockets carry both ways where the platform lets them
       // (`crate::ecn`). Over ICE-TCP and TURN relays nothing is marked on
       // the wire, which the remote's feedback reports as bleached.
-      .with_ecn(crate::ecn::supported())
+      .congestion(|congestion| congestion.with_ecn(crate::ecn::supported()))
       // A bundle-only section of an initial offer (every section but the
       // first under `max-bundle`, a second section of one media type under
       // `balanced`) in the form browsers take: `a=rtcp-mux` and the group's
@@ -3054,17 +3064,15 @@ impl Peer {
       // WebKit and Firefox refuse the RFC 9143 / RFC 9429 section 5.2.1 form
       // ("rtcp-mux must be enabled when BUNDLE is enabled."), and this side
       // offers to browsers.
-      .with_bundle_only_sections_in_browser_form(true)
-      // An app that never relays the peer's end-of-candidates (the common
-      // `if (e.candidate) pc.addIceCandidate(e.candidate)`) still reaches
-      // `failed` once the RFC 8863 PAC timer runs out, as Chrome, Safari and
-      // Firefox do, instead of staying `disconnected` for ever.
-      .with_ice_failed_without_end_of_candidates(true);
+      .sdp(|sdp| sdp.with_bundle_only_sections_in_browser_form(true));
     if let Some(net) = net {
-      settings = settings.with_lite(net.ice_lite);
-      if let Some((disconnected, failed, keep_alive)) = net.ice_timeouts {
-        settings = settings.with_ice_timeouts(disconnected, failed, keep_alive);
-      }
+      settings = settings.ice(|mut ice| {
+        ice = ice.with_lite(net.ice_lite);
+        if let Some((disconnected, failed, keep_alive)) = net.ice_timeouts {
+          ice = ice.with_timeouts(disconnected, failed, keep_alive);
+        }
+        ice
+      });
     }
     // mDNS: what the network asks for (resolving the peer's `.local`
     // candidates by default, as browsers do), when it can be used here.
@@ -3134,25 +3142,26 @@ impl Peer {
     let engine_nat = mdns_mode != MdnsMode::Gather
       && net.is_some_and(|n| !n.public_srflx && !n.public_addresses.is_empty());
     if engine_nat && let Some(net) = net {
-      settings = settings.with_nat_1to1_ips(
-        net
-          .public_addresses
-          .iter()
-          .map(|p| match p.private {
-            Some(private) => format!("{}/{private}", p.public),
-            None => p.public.to_string(),
-          })
-          .collect(),
-        RTCIceCandidateType::Host,
-      );
+      let ips = net
+        .public_addresses
+        .iter()
+        .map(|p| match p.private {
+          Some(private) => format!("{}/{private}", p.public),
+          None => p.public.to_string(),
+        })
+        .collect();
+      settings = settings
+        .ice(|ice| ice.with_nat_1to1_ips(ips, RTCIceCandidateType::Host));
     }
-    settings = settings
-      .with_multicast_dns_mode(match mdns_mode {
-        MdnsMode::Off => MulticastDnsMode::Disabled,
-        MdnsMode::Resolve => MulticastDnsMode::QueryOnly,
-        MdnsMode::Gather => MulticastDnsMode::QueryAndGather,
-      })
-      .with_multicast_dns_timeout(Some(MDNS_QUERY_TIMEOUT));
+    settings = settings.mdns(|mdns| {
+      mdns
+        .with_mode(match mdns_mode {
+          MdnsMode::Off => MulticastDnsMode::Disabled,
+          MdnsMode::Resolve => MulticastDnsMode::QueryOnly,
+          MdnsMode::Gather => MulticastDnsMode::QueryAndGather,
+        })
+        .with_timeout(Some(MDNS_QUERY_TIMEOUT))
+    });
     let settings = settings.build();
     let pc = RTCPeerConnectionBuilder::new()
       .with_configuration(config)
