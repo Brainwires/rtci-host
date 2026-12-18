@@ -430,6 +430,7 @@ async fn received_within(socket: &UdpSocket, d: Duration) -> bool {
 
 #[tokio::test]
 async fn gate_deny_all_creates_no_socket() {
+  run_local(async {
   let io = Rc::new(CountingNetIo::default());
   let gate = Rc::new(RecordingGate {
     deny_all: true,
@@ -505,117 +506,128 @@ async fn gate_deny_all_creates_no_socket() {
   assert!(gate.interfaces_asked.get() > 0);
   a.close();
   b.close();
+  })
+  .await;
 }
 
 #[tokio::test]
 async fn detached_ask_gate_denies_by_default() {
-  let io = Rc::new(CountingNetIo::default());
-  let gate = AskGate::new();
-  let a = peer(Rc::new(gate.clone()), io.clone());
-  let mut seen = Vec::new();
-  a.create_data_channel("x", RTCDataChannelInit::default())
-    .unwrap();
-  let offer = a.create_offer(false).unwrap();
-  a.set_local_description("offer", offer).unwrap();
-  wait_for(&a, &mut seen, gathered).await;
-  let op = add_candidate(&a, &candidate("127.0.0.1:40000".parse().unwrap()));
-  let message = not_capable(outcome(&a, &mut seen, op).await);
-  assert_eq!(message, NO_GATE_REGISTERED);
-  assert_eq!(io.sockets_and_lookups(), 0);
-  assert!(gate.take_requests().is_empty());
-  a.close();
+  run_local(async {
+    let io = Rc::new(CountingNetIo::default());
+    let gate = AskGate::new();
+    let a = peer(Rc::new(gate.clone()), io.clone());
+    let mut seen = Vec::new();
+    a.create_data_channel("x", RTCDataChannelInit::default())
+      .unwrap();
+    let offer = a.create_offer(false).unwrap();
+    a.set_local_description("offer", offer).unwrap();
+    wait_for(&a, &mut seen, gathered).await;
+    let op = add_candidate(&a, &candidate("127.0.0.1:40000".parse().unwrap()));
+    let message = not_capable(outcome(&a, &mut seen, op).await);
+    assert_eq!(message, NO_GATE_REGISTERED);
+    assert_eq!(io.sockets_and_lookups(), 0);
+    assert!(gate.take_requests().is_empty());
+    a.close();
+  })
+  .await;
 }
 
 #[tokio::test]
 async fn gate_pending_blocks_until_answer() {
-  let io = Rc::new(CountingNetIo::default());
-  let mut front = Front::new();
-  let a = peer(front.gate(), io.clone());
-  let mut seen = Vec::new();
-  a.create_data_channel("x", RTCDataChannelInit::default())
-    .unwrap();
-  let offer = a.create_offer(false).unwrap();
-  a.set_local_description("offer", offer.clone()).unwrap();
+  run_local(async {
+    let io = Rc::new(CountingNetIo::default());
+    let mut front = Front::new();
+    let a = peer(front.gate(), io.clone());
+    let mut seen = Vec::new();
+    a.create_data_channel("x", RTCDataChannelInit::default())
+      .unwrap();
+    let offer = a.create_offer(false).unwrap();
+    a.set_local_description("offer", offer.clone()).unwrap();
 
-  // The binds wait for the gate: interfaces first, then the loopback bind.
-  let req = front.next(kind("interfaces")).await;
-  tokio::time::sleep(Duration::from_millis(300)).await;
-  assert_eq!(io.sockets_and_lookups(), 0);
-  assert!(
-    front
-      .gate
-      .answer(req.ticket, Verdict::Deny("no".to_string()))
-  );
-  let req = front.next(kind("bind")).await;
-  assert_eq!(req.host.as_deref(), Some("127.0.0.1"));
-  assert_eq!(req.dir, Some("listen"));
-  tokio::time::sleep(Duration::from_millis(300)).await;
-  assert_eq!(io.sockets_and_lookups(), 0, "no socket before the allow");
-  assert!(!seen.iter().any(gathered));
-  assert!(front.gate.answer(req.ticket, Verdict::Allow));
-  wait_for(&a, &mut seen, gathered).await;
-  assert_eq!(io.count("bind_udp"), 1);
+    // The binds wait for the gate: interfaces first, then the loopback bind.
+    let req = front.next(kind("interfaces")).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(io.sockets_and_lookups(), 0);
+    assert!(
+      front
+        .gate
+        .answer(req.ticket, Verdict::Deny("no".to_string()))
+    );
+    let req = front.next(kind("bind")).await;
+    assert_eq!(req.host.as_deref(), Some("127.0.0.1"));
+    assert_eq!(req.dir, Some("listen"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(io.sockets_and_lookups(), 0, "no socket before the allow");
+    assert!(!seen.iter().any(gathered));
+    assert!(front.gate.answer(req.ticket, Verdict::Allow));
+    wait_for(&a, &mut seen, gathered).await;
+    assert_eq!(io.count("bind_udp"), 1);
 
-  // The remote description names a candidate the test listens on: nothing
-  // reaches it, and the operation doesn't finish, before the allow.
-  let (allowed_sock, allowed) = listener().await;
-  let b = remote();
-  b.set_remote_description("offer", without_candidates(&offer))
-    .unwrap();
-  let answer = b.create_answer().unwrap();
-  b.set_local_description("answer", answer.clone()).unwrap();
-  let answer = with_candidate(&without_candidates(&answer), allowed);
-  let op = a.set_remote_description("answer", answer).unwrap();
-  let req = front.next(kind("remoteCandidate")).await;
-  assert_eq!(req.port, Some(allowed.port()));
-  assert!(!received_within(&allowed_sock, Duration::from_secs(1)).await);
-  seen.extend(events_within(&a, Duration::from_millis(100)).await);
-  assert!(op_done(&seen, op).is_none(), "pending until answered");
+    // The remote description names a candidate the test listens on: nothing
+    // reaches it, and the operation doesn't finish, before the allow.
+    let (allowed_sock, allowed) = listener().await;
+    let b = remote();
+    b.set_remote_description("offer", without_candidates(&offer))
+      .unwrap();
+    let answer = b.create_answer().unwrap();
+    b.set_local_description("answer", answer.clone()).unwrap();
+    let answer = with_candidate(&without_candidates(&answer), allowed);
+    let op = a.set_remote_description("answer", answer).unwrap();
+    let req = front.next(kind("remoteCandidate")).await;
+    assert_eq!(req.port, Some(allowed.port()));
+    assert!(!received_within(&allowed_sock, Duration::from_secs(1)).await);
+    seen.extend(events_within(&a, Duration::from_millis(100)).await);
+    assert!(op_done(&seen, op).is_none(), "pending until answered");
 
-  // A late allow (well within the timeout): the operation finishes and
-  // the address gets ICE's checks.
-  assert!(front.gate.answer(req.ticket, Verdict::Allow));
-  outcome(&a, &mut seen, op).await.unwrap();
-  assert!(received_within(&allowed_sock, Duration::from_secs(5)).await);
+    // A late allow (well within the timeout): the operation finishes and
+    // the address gets ICE's checks.
+    assert!(front.gate.answer(req.ticket, Verdict::Allow));
+    outcome(&a, &mut seen, op).await.unwrap();
+    assert!(received_within(&allowed_sock, Duration::from_secs(5)).await);
 
-  // Another address, refused: the operation fails and nothing reaches it.
-  let (refused_sock, refused) = listener().await;
-  let op = add_candidate(&a, &candidate(refused));
-  let req = front.next(kind("remoteCandidate")).await;
-  assert_eq!(req.port, Some(refused.port()));
-  assert!(
-    front
-      .gate
-      .answer(req.ticket, Verdict::Deny("refused".to_string()))
-  );
-  assert_eq!(not_capable(outcome(&a, &mut seen, op).await), "refused");
-  assert!(!received_within(&refused_sock, Duration::from_secs(1)).await);
+    // Another address, refused: the operation fails and nothing reaches it.
+    let (refused_sock, refused) = listener().await;
+    let op = add_candidate(&a, &candidate(refused));
+    let req = front.next(kind("remoteCandidate")).await;
+    assert_eq!(req.port, Some(refused.port()));
+    assert!(
+      front
+        .gate
+        .answer(req.ticket, Verdict::Deny("refused".to_string()))
+    );
+    assert_eq!(not_capable(outcome(&a, &mut seen, op).await), "refused");
+    assert!(!received_within(&refused_sock, Duration::from_secs(1)).await);
 
-  assert_eq!(io.count("resolve"), 0);
-  assert_eq!(io.count("connect_tcp"), 0);
-  assert_eq!(io.count("bind_mdns"), 0);
-  io.assert_tokens_matched();
-  a.close();
-  b.close();
+    assert_eq!(io.count("resolve"), 0);
+    assert_eq!(io.count("connect_tcp"), 0);
+    assert_eq!(io.count("bind_mdns"), 0);
+    io.assert_tokens_matched();
+    a.close();
+    b.close();
+  })
+  .await;
 }
 
 #[tokio::test]
 async fn unanswered_question_times_out_as_deny() {
-  let mut front = Front::new();
-  front.gate.set_timeout(Duration::from_millis(300));
-  let a = peer(front.gate(), Rc::new(PlainNetIo));
-  let (_b, sdp) = offer(false).await;
-  let mut seen = Vec::new();
-  let op = a.set_remote_description("offer", sdp).unwrap();
-  outcome(&a, &mut seen, op).await.unwrap();
-  let op = add_candidate(&a, &candidate("127.0.0.1:40000".parse().unwrap()));
-  let req = front.next(kind("remoteCandidate")).await;
-  let message = not_capable(outcome(&a, &mut seen, op).await);
-  assert!(message.contains("not answered within 300 ms"), "{message}");
-  // Too late: no one waits, and the ticket is gone.
-  assert!(!front.gate.answer(req.ticket, Verdict::Allow));
-  assert_eq!(front.gate.pending(), 0);
-  a.close();
+  run_local(async {
+    let mut front = Front::new();
+    front.gate.set_timeout(Duration::from_millis(300));
+    let a = peer(front.gate(), Rc::new(PlainNetIo));
+    let (_b, sdp) = offer(false).await;
+    let mut seen = Vec::new();
+    let op = a.set_remote_description("offer", sdp).unwrap();
+    outcome(&a, &mut seen, op).await.unwrap();
+    let op = add_candidate(&a, &candidate("127.0.0.1:40000".parse().unwrap()));
+    let req = front.next(kind("remoteCandidate")).await;
+    let message = not_capable(outcome(&a, &mut seen, op).await);
+    assert!(message.contains("not answered within 300 ms"), "{message}");
+    // Too late: no one waits, and the ticket is gone.
+    assert!(!front.gate.answer(req.ticket, Verdict::Allow));
+    assert_eq!(front.gate.pending(), 0);
+    a.close();
+  })
+  .await;
 }
 
 /// A gate whose asks fail.
@@ -642,130 +654,144 @@ impl NetGate for BrokenGate {
 
 #[tokio::test]
 async fn gate_error_is_deny() {
-  for panic_in_ask in [true, false] {
-    let a = peer(Rc::new(BrokenGate { panic_in_ask }), Rc::new(PlainNetIo));
+  run_local(async {
+    for panic_in_ask in [true, false] {
+      let a = peer(Rc::new(BrokenGate { panic_in_ask }), Rc::new(PlainNetIo));
+      let (_b, sdp) = offer(false).await;
+      let mut seen = Vec::new();
+      let op = a.set_remote_description("offer", sdp).unwrap();
+      outcome(&a, &mut seen, op).await.unwrap();
+      let op =
+        add_candidate(&a, &candidate("127.0.0.1:40000".parse().unwrap()));
+      let message = not_capable(outcome(&a, &mut seen, op).await);
+      assert!(message.contains("failed"), "{message}");
+      a.close();
+    }
+    // A front end that goes away (detach) refuses what it was asked.
+    let mut front = Front::new();
+    let a = peer(front.gate(), Rc::new(PlainNetIo));
     let (_b, sdp) = offer(false).await;
     let mut seen = Vec::new();
     let op = a.set_remote_description("offer", sdp).unwrap();
     outcome(&a, &mut seen, op).await.unwrap();
     let op = add_candidate(&a, &candidate("127.0.0.1:40000".parse().unwrap()));
-    let message = not_capable(outcome(&a, &mut seen, op).await);
-    assert!(message.contains("failed"), "{message}");
+    front.next(kind("remoteCandidate")).await;
+    front.gate.detach();
+    assert_eq!(
+      not_capable(outcome(&a, &mut seen, op).await),
+      NO_GATE_REGISTERED
+    );
     a.close();
-  }
-  // A front end that goes away (detach) refuses what it was asked.
-  let mut front = Front::new();
-  let a = peer(front.gate(), Rc::new(PlainNetIo));
-  let (_b, sdp) = offer(false).await;
-  let mut seen = Vec::new();
-  let op = a.set_remote_description("offer", sdp).unwrap();
-  outcome(&a, &mut seen, op).await.unwrap();
-  let op = add_candidate(&a, &candidate("127.0.0.1:40000".parse().unwrap()));
-  front.next(kind("remoteCandidate")).await;
-  front.gate.detach();
-  assert_eq!(
-    not_capable(outcome(&a, &mut seen, op).await),
-    NO_GATE_REGISTERED
-  );
-  a.close();
+  })
+  .await;
 }
 
 #[tokio::test]
 async fn answers_are_cached_and_asks_deduped() {
-  let mut front = Front::new();
-  let a = peer(front.gate(), Rc::new(PlainNetIo));
-  let (_b, sdp) = offer(false).await;
-  let mut seen = Vec::new();
-  let op = a.set_remote_description("offer", sdp.clone()).unwrap();
-  outcome(&a, &mut seen, op).await.unwrap();
-  let x: SocketAddr = "127.0.0.1:40000".parse().unwrap();
-  // Two operations on one address: one request.
-  let first = add_candidate(&a, &candidate(x));
-  let second = add_candidate(&a, &candidate(x));
-  let req = front.next(kind("remoteCandidate")).await;
-  tokio::time::sleep(Duration::from_millis(200)).await;
-  assert!(front.drain("remoteCandidate").is_empty(), "asked once");
-  front.gate.answer(req.ticket, Verdict::Allow);
-  outcome(&a, &mut seen, first).await.unwrap();
-  outcome(&a, &mut seen, second).await.unwrap();
-  // Asked again later: answered from the cache.
-  let third = add_candidate(&a, &candidate(x));
-  outcome(&a, &mut seen, third).await.unwrap();
-  // A refusal is remembered too.
-  let y: SocketAddr = "127.0.0.1:40001".parse().unwrap();
-  let op = add_candidate(&a, &candidate(y));
-  let req = front.next(kind("remoteCandidate")).await;
-  front
-    .gate
-    .answer(req.ticket, Verdict::Deny("no".to_string()));
-  not_capable(outcome(&a, &mut seen, op).await);
-  let op = add_candidate(&a, &candidate(y));
-  not_capable(outcome(&a, &mut seen, op).await);
-  // Another connection on the same gate: the gate's memory answers at
-  // once (`decide`), so its operation finishes before the call returns.
-  let c = peer(front.gate(), Rc::new(PlainNetIo));
-  let (_d, sdp) = offer(false).await;
-  let mut seen_c = Vec::new();
-  let op = c.set_remote_description("offer", sdp).unwrap();
-  outcome(&c, &mut seen_c, op).await.unwrap();
-  let op = add_candidate(&c, &candidate(x));
-  let batch = c.next_events().await.unwrap();
-  assert_eq!(op_done(&batch, op), Some(Ok(())), "{batch:?}");
-  tokio::time::sleep(Duration::from_millis(100)).await;
-  assert!(front.drain("remoteCandidate").is_empty());
-  a.close();
-  c.close();
+  run_local(async {
+    let mut front = Front::new();
+    let a = peer(front.gate(), Rc::new(PlainNetIo));
+    let (_b, sdp) = offer(false).await;
+    let mut seen = Vec::new();
+    let op = a.set_remote_description("offer", sdp.clone()).unwrap();
+    outcome(&a, &mut seen, op).await.unwrap();
+    let x: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+    // Two operations on one address: one request.
+    let first = add_candidate(&a, &candidate(x));
+    let second = add_candidate(&a, &candidate(x));
+    let req = front.next(kind("remoteCandidate")).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(front.drain("remoteCandidate").is_empty(), "asked once");
+    front.gate.answer(req.ticket, Verdict::Allow);
+    outcome(&a, &mut seen, first).await.unwrap();
+    outcome(&a, &mut seen, second).await.unwrap();
+    // Asked again later: answered from the cache.
+    let third = add_candidate(&a, &candidate(x));
+    outcome(&a, &mut seen, third).await.unwrap();
+    // A refusal is remembered too.
+    let y: SocketAddr = "127.0.0.1:40001".parse().unwrap();
+    let op = add_candidate(&a, &candidate(y));
+    let req = front.next(kind("remoteCandidate")).await;
+    front
+      .gate
+      .answer(req.ticket, Verdict::Deny("no".to_string()));
+    not_capable(outcome(&a, &mut seen, op).await);
+    let op = add_candidate(&a, &candidate(y));
+    not_capable(outcome(&a, &mut seen, op).await);
+    // Another connection on the same gate: the gate's memory answers at
+    // once (`decide`), so its operation finishes before the call returns.
+    let c = peer(front.gate(), Rc::new(PlainNetIo));
+    let (_d, sdp) = offer(false).await;
+    let mut seen_c = Vec::new();
+    let op = c.set_remote_description("offer", sdp).unwrap();
+    outcome(&c, &mut seen_c, op).await.unwrap();
+    let op = add_candidate(&c, &candidate(x));
+    let batch = c.next_events().await.unwrap();
+    assert_eq!(op_done(&batch, op), Some(Ok(())), "{batch:?}");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(front.drain("remoteCandidate").is_empty());
+    a.close();
+    c.close();
+  })
+  .await;
 }
 
 #[tokio::test]
 async fn operations_complete_in_order() {
-  let mut front = Front::new();
-  let a = peer(front.gate(), Rc::new(PlainNetIo));
-  let (_b, sdp) = offer(false).await;
-  let mut seen = Vec::new();
-  let op = a.set_remote_description("offer", sdp).unwrap();
-  outcome(&a, &mut seen, op).await.unwrap();
-  let first = add_candidate(&a, &candidate("127.0.0.1:40000".parse().unwrap()));
-  // End-of-candidates needs no answer, but waits for the one before it.
-  let second = add_candidate(&a, "");
-  let req = front.next(kind("remoteCandidate")).await;
-  seen.extend(events_within(&a, Duration::from_millis(200)).await);
-  assert!(op_done(&seen, second).is_none());
-  front.gate.answer(req.ticket, Verdict::Allow);
-  outcome(&a, &mut seen, second).await.unwrap();
-  let order: Vec<u32> = seen
-    .iter()
-    .filter_map(|e| match e {
-      JsEvent::OpDone { op, .. } => Some(*op),
-      _ => None,
-    })
-    .collect();
-  let i = order.iter().position(|o| *o == first).unwrap();
-  let j = order.iter().position(|o| *o == second).unwrap();
-  assert!(i < j, "{order:?}");
-  a.close();
+  run_local(async {
+    let mut front = Front::new();
+    let a = peer(front.gate(), Rc::new(PlainNetIo));
+    let (_b, sdp) = offer(false).await;
+    let mut seen = Vec::new();
+    let op = a.set_remote_description("offer", sdp).unwrap();
+    outcome(&a, &mut seen, op).await.unwrap();
+    let first =
+      add_candidate(&a, &candidate("127.0.0.1:40000".parse().unwrap()));
+    // End-of-candidates needs no answer, but waits for the one before it.
+    let second = add_candidate(&a, "");
+    let req = front.next(kind("remoteCandidate")).await;
+    seen.extend(events_within(&a, Duration::from_millis(200)).await);
+    assert!(op_done(&seen, second).is_none());
+    front.gate.answer(req.ticket, Verdict::Allow);
+    outcome(&a, &mut seen, second).await.unwrap();
+    let order: Vec<u32> = seen
+      .iter()
+      .filter_map(|e| match e {
+        JsEvent::OpDone { op, .. } => Some(*op),
+        _ => None,
+      })
+      .collect();
+    let i = order.iter().position(|o| *o == first).unwrap();
+    let j = order.iter().position(|o| *o == second).unwrap();
+    assert!(i < j, "{order:?}");
+    a.close();
+  })
+  .await;
 }
 
 #[tokio::test]
 async fn closing_finishes_waiting_operations() {
-  let mut front = Front::new();
-  let a = peer(front.gate(), Rc::new(PlainNetIo));
-  let (_b, sdp) = offer(false).await;
-  let mut seen = Vec::new();
-  let op = a.set_remote_description("offer", sdp).unwrap();
-  outcome(&a, &mut seen, op).await.unwrap();
-  let op = add_candidate(&a, &candidate("127.0.0.1:40000".parse().unwrap()));
-  let req = front.next(kind("remoteCandidate")).await;
-  a.close();
-  while let Some(batch) = a.next_events().await {
-    seen.extend(batch);
-  }
-  match op_done(&seen, op) {
-    Some(Err(e)) => assert_eq!(e.kind, ErrorKind::InvalidState),
-    other => panic!("{other:?}"),
-  }
-  tokio::time::sleep(Duration::from_millis(50)).await;
-  assert!(!front.gate.answer(req.ticket, Verdict::Allow));
+  run_local(async {
+    let mut front = Front::new();
+    let a = peer(front.gate(), Rc::new(PlainNetIo));
+    let (_b, sdp) = offer(false).await;
+    let mut seen = Vec::new();
+    let op = a.set_remote_description("offer", sdp).unwrap();
+    outcome(&a, &mut seen, op).await.unwrap();
+    let op = add_candidate(&a, &candidate("127.0.0.1:40000".parse().unwrap()));
+    let req = front.next(kind("remoteCandidate")).await;
+    a.close();
+    while let Some(batch) = a.next_events().await {
+      seen.extend(batch);
+    }
+    match op_done(&seen, op) {
+      Some(Err(e)) => assert_eq!(e.kind, ErrorKind::InvalidState),
+      other => panic!("{other:?}"),
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!front.gate.answer(req.ticket, Verdict::Allow));
+  })
+  .await;
 }
 
 // ---------------------------------------------------------------------------
@@ -774,60 +800,66 @@ async fn closing_finishes_waiting_operations() {
 
 #[tokio::test]
 async fn sync_gate_finishes_operations_before_returning() {
-  let refuse: SocketAddr = "127.0.0.1:40000".parse().unwrap();
-  let gate = Rc::new(RecordingGate {
-    deny: vec![],
-    ..Default::default()
-  });
-  let a = peer(gate, Rc::new(PlainNetIo));
-  let (_b, sdp) = offer(true).await;
-  let op = a.set_remote_description("offer", sdp).unwrap();
-  // Applied already: the answer can be made at once, and the `opdone` is
-  // the first event out.
-  a.create_answer().unwrap();
-  let batch = a.next_events().await.unwrap();
-  assert_eq!(op_done(&batch, op), Some(Ok(())), "{batch:?}");
-  let denying = Rc::new(RecordingGate {
-    deny: vec![ReachKind::RemoteCandidate],
-    ..Default::default()
-  });
-  let c = peer(denying, Rc::new(PlainNetIo));
-  let (_d, sdp) = offer(false).await;
-  let op = c.set_remote_description("offer", sdp).unwrap();
-  let batch = c.next_events().await.unwrap();
-  assert_eq!(op_done(&batch, op), Some(Ok(())));
-  let op = add_candidate(&c, &candidate(refuse));
-  let batch = c.next_events().await.unwrap();
-  not_capable(op_done(&batch, op).unwrap());
-  a.close();
-  c.close();
+  run_local(async {
+    let refuse: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+    let gate = Rc::new(RecordingGate {
+      deny: vec![],
+      ..Default::default()
+    });
+    let a = peer(gate, Rc::new(PlainNetIo));
+    let (_b, sdp) = offer(true).await;
+    let op = a.set_remote_description("offer", sdp).unwrap();
+    // Applied already: the answer can be made at once, and the `opdone` is
+    // the first event out.
+    a.create_answer().unwrap();
+    let batch = a.next_events().await.unwrap();
+    assert_eq!(op_done(&batch, op), Some(Ok(())), "{batch:?}");
+    let denying = Rc::new(RecordingGate {
+      deny: vec![ReachKind::RemoteCandidate],
+      ..Default::default()
+    });
+    let c = peer(denying, Rc::new(PlainNetIo));
+    let (_d, sdp) = offer(false).await;
+    let op = c.set_remote_description("offer", sdp).unwrap();
+    let batch = c.next_events().await.unwrap();
+    assert_eq!(op_done(&batch, op), Some(Ok(())));
+    let op = add_candidate(&c, &candidate(refuse));
+    let batch = c.next_events().await.unwrap();
+    not_capable(op_done(&batch, op).unwrap());
+    a.close();
+    c.close();
+  })
+  .await;
 }
 
 #[tokio::test]
 async fn sync_gate_connects_with_a_token_for_every_socket() {
-  let io = Rc::new(CountingNetIo::default());
-  let a = peer(allow_all(), io.clone());
-  let b = remote();
-  let (mut ea, mut eb) = (Vec::new(), Vec::new());
-  a.create_data_channel("chat", RTCDataChannelInit::default())
-    .unwrap();
-  let offer = a.create_offer(false).unwrap();
-  a.set_local_description("offer", offer).unwrap();
-  wait_for(&a, &mut ea, gathered).await;
-  b.set_remote_description("offer", a.local_description().unwrap().1)
-    .unwrap();
-  let answer = b.create_answer().unwrap();
-  b.set_local_description("answer", answer).unwrap();
-  wait_for(&b, &mut eb, gathered).await;
-  a.set_remote_description("answer", b.local_description().unwrap().1)
-    .unwrap();
-  let open = |e: &JsEvent| matches!(e, JsEvent::DataChannelOpen { .. });
-  wait_for(&a, &mut ea, open).await;
-  wait_for(&b, &mut eb, open).await;
-  assert!(io.count("bind_udp") >= 1);
-  io.assert_tokens_matched();
-  a.close();
-  b.close();
+  run_local(async {
+    let io = Rc::new(CountingNetIo::default());
+    let a = peer(allow_all(), io.clone());
+    let b = remote();
+    let (mut ea, mut eb) = (Vec::new(), Vec::new());
+    a.create_data_channel("chat", RTCDataChannelInit::default())
+      .unwrap();
+    let offer = a.create_offer(false).unwrap();
+    a.set_local_description("offer", offer).unwrap();
+    wait_for(&a, &mut ea, gathered).await;
+    b.set_remote_description("offer", a.local_description().unwrap().1)
+      .unwrap();
+    let answer = b.create_answer().unwrap();
+    b.set_local_description("answer", answer).unwrap();
+    wait_for(&b, &mut eb, gathered).await;
+    a.set_remote_description("answer", b.local_description().unwrap().1)
+      .unwrap();
+    let open = |e: &JsEvent| matches!(e, JsEvent::DataChannelOpen { .. });
+    wait_for(&a, &mut ea, open).await;
+    wait_for(&b, &mut eb, open).await;
+    assert!(io.count("bind_udp") >= 1);
+    io.assert_tokens_matched();
+    a.close();
+    b.close();
+  })
+  .await;
 }
 
 // ---------------------------------------------------------------------------
@@ -836,140 +868,155 @@ async fn sync_gate_connects_with_a_token_for_every_socket() {
 
 #[tokio::test]
 async fn reach_kind_bind() {
-  let io = Rc::new(CountingNetIo::default());
-  let gate = allow_all();
-  let a = peer(gate.clone(), io.clone());
-  let mut seen = Vec::new();
-  a.create_data_channel("x", RTCDataChannelInit::default())
-    .unwrap();
-  let offer = a.create_offer(false).unwrap();
-  a.set_local_description("offer", offer).unwrap();
-  wait_for(&a, &mut seen, gathered).await;
-  let asked = gate.asked(ReachKind::Bind);
-  assert!(
-    asked
-      .iter()
-      .any(|r| r.dir == Direction::Listen && r.port.is_none()),
-    "{asked:?}"
-  );
-  assert_eq!(io.count("bind_udp"), 1);
-  io.assert_tokens_matched();
-  a.close();
+  run_local(async {
+    let io = Rc::new(CountingNetIo::default());
+    let gate = allow_all();
+    let a = peer(gate.clone(), io.clone());
+    let mut seen = Vec::new();
+    a.create_data_channel("x", RTCDataChannelInit::default())
+      .unwrap();
+    let offer = a.create_offer(false).unwrap();
+    a.set_local_description("offer", offer).unwrap();
+    wait_for(&a, &mut seen, gathered).await;
+    let asked = gate.asked(ReachKind::Bind);
+    assert!(
+      asked
+        .iter()
+        .any(|r| r.dir == Direction::Listen && r.port.is_none()),
+      "{asked:?}"
+    );
+    assert_eq!(io.count("bind_udp"), 1);
+    io.assert_tokens_matched();
+    a.close();
+  })
+  .await;
 }
 
 #[tokio::test]
 async fn reach_kind_ice_server_and_resolved() {
-  let (server, addr) = listener().await;
-  let io = Rc::new(CountingNetIo::default());
-  let gate = allow_all();
-  let url = format!("stun:127.0.0.1:{}", addr.port());
-  let a = Peer::new(
-    PeerOptions {
-      ice_servers: vec![IceServerSpec::parse(&url, None, None).unwrap()],
-      ..Default::default()
-    },
-    gate.clone(),
-    io.clone(),
-  )
-  .unwrap();
-  a.create_data_channel("x", RTCDataChannelInit::default())
+  run_local(async {
+    let (server, addr) = listener().await;
+    let io = Rc::new(CountingNetIo::default());
+    let gate = allow_all();
+    let url = format!("stun:127.0.0.1:{}", addr.port());
+    let a = Peer::new(
+      PeerOptions {
+        ice_servers: vec![IceServerSpec::parse(&url, None, None).unwrap()],
+        ..Default::default()
+      },
+      gate.clone(),
+      io.clone(),
+    )
     .unwrap();
-  let offer = a.create_offer(false).unwrap();
-  a.set_local_description("offer", offer).unwrap();
-  // The binding request reaches the server once both were allowed.
-  assert!(received_within(&server, Duration::from_secs(5)).await);
-  let before_dns = gate.asked(ReachKind::IceServer);
-  assert_eq!(before_dns.len(), 1, "{before_dns:?}");
-  assert_eq!(before_dns[0].host, Host::Name("127.0.0.1".to_string()));
-  assert_eq!(before_dns[0].port, Some(addr.port()));
-  let resolved = gate.asked(ReachKind::IceServerResolved);
-  assert_eq!(resolved.len(), 1, "{resolved:?}");
-  assert_eq!(resolved[0].socket_addr(), Some(addr));
-  assert_eq!(resolved[0].resolved_from.as_deref(), Some("127.0.0.1"));
-  assert_eq!(io.count("resolve"), 1);
-  io.assert_tokens_matched();
-  a.close();
+    a.create_data_channel("x", RTCDataChannelInit::default())
+      .unwrap();
+    let offer = a.create_offer(false).unwrap();
+    a.set_local_description("offer", offer).unwrap();
+    // The binding request reaches the server once both were allowed.
+    assert!(received_within(&server, Duration::from_secs(5)).await);
+    let before_dns = gate.asked(ReachKind::IceServer);
+    assert_eq!(before_dns.len(), 1, "{before_dns:?}");
+    assert_eq!(before_dns[0].host, Host::Name("127.0.0.1".to_string()));
+    assert_eq!(before_dns[0].port, Some(addr.port()));
+    let resolved = gate.asked(ReachKind::IceServerResolved);
+    assert_eq!(resolved.len(), 1, "{resolved:?}");
+    assert_eq!(resolved[0].socket_addr(), Some(addr));
+    assert_eq!(resolved[0].resolved_from.as_deref(), Some("127.0.0.1"));
+    assert_eq!(io.count("resolve"), 1);
+    io.assert_tokens_matched();
+    a.close();
+  })
+  .await;
 }
 
 #[tokio::test]
 async fn reach_kind_ice_server_denied_is_not_resolved() {
-  let io = Rc::new(CountingNetIo::default());
-  let gate = Rc::new(RecordingGate {
-    deny: vec![ReachKind::IceServer],
-    ..Default::default()
-  });
-  let a = Peer::new(
-    PeerOptions {
-      ice_servers: vec![
-        IceServerSpec::parse("stun:stun.example.com", None, None).unwrap(),
-      ],
+  run_local(async {
+    let io = Rc::new(CountingNetIo::default());
+    let gate = Rc::new(RecordingGate {
+      deny: vec![ReachKind::IceServer],
       ..Default::default()
-    },
-    gate.clone(),
-    io.clone(),
-  )
-  .unwrap();
-  let mut seen = Vec::new();
-  a.create_data_channel("x", RTCDataChannelInit::default())
+    });
+    let a = Peer::new(
+      PeerOptions {
+        ice_servers: vec![
+          IceServerSpec::parse("stun:stun.example.com", None, None).unwrap(),
+        ],
+        ..Default::default()
+      },
+      gate.clone(),
+      io.clone(),
+    )
     .unwrap();
-  let offer = a.create_offer(false).unwrap();
-  a.set_local_description("offer", offer).unwrap();
-  wait_for(&a, &mut seen, gathered).await;
-  assert_eq!(io.count("resolve"), 0);
-  assert!(seen.iter().any(|e| matches!(
-    e,
-    JsEvent::IceCandidateError { url, .. } if url.starts_with("stun:")
-  )));
-  a.close();
+    let mut seen = Vec::new();
+    a.create_data_channel("x", RTCDataChannelInit::default())
+      .unwrap();
+    let offer = a.create_offer(false).unwrap();
+    a.set_local_description("offer", offer).unwrap();
+    wait_for(&a, &mut seen, gathered).await;
+    assert_eq!(io.count("resolve"), 0);
+    assert!(seen.iter().any(|e| matches!(
+      e,
+      JsEvent::IceCandidateError { url, .. } if url.starts_with("stun:")
+    )));
+    a.close();
+  })
+  .await;
 }
 
 #[tokio::test]
 async fn reach_kind_remote_candidate() {
-  let gate = allow_all();
-  let a = peer(gate.clone(), Rc::new(PlainNetIo));
-  let (_b, sdp) = offer(false).await;
-  let mut seen = Vec::new();
-  let op = a.set_remote_description("offer", sdp).unwrap();
-  outcome(&a, &mut seen, op).await.unwrap();
-  let x: SocketAddr = "127.0.0.1:40000".parse().unwrap();
-  let op = add_candidate(&a, &candidate(x));
-  outcome(&a, &mut seen, op).await.unwrap();
-  let asked = gate.asked(ReachKind::RemoteCandidate);
-  assert_eq!(asked.len(), 1);
-  assert_eq!(asked[0].socket_addr(), Some(x));
-  assert_eq!(asked[0].dir, Direction::Connect);
-  a.close();
+  run_local(async {
+    let gate = allow_all();
+    let a = peer(gate.clone(), Rc::new(PlainNetIo));
+    let (_b, sdp) = offer(false).await;
+    let mut seen = Vec::new();
+    let op = a.set_remote_description("offer", sdp).unwrap();
+    outcome(&a, &mut seen, op).await.unwrap();
+    let x: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+    let op = add_candidate(&a, &candidate(x));
+    outcome(&a, &mut seen, op).await.unwrap();
+    let asked = gate.asked(ReachKind::RemoteCandidate);
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].socket_addr(), Some(x));
+    assert_eq!(asked[0].dir, Direction::Connect);
+    a.close();
+  })
+  .await;
 }
 
 #[tokio::test]
 async fn reach_kind_send_to() {
-  // A learns B only from B's checks (peer-reflexive): its answers are the
-  // first datagrams to a new address.
-  let gate = allow_all();
-  let a = peer(gate.clone(), Rc::new(PlainNetIo));
-  let b = remote();
-  let (mut ea, mut eb) = (Vec::new(), Vec::new());
-  a.create_data_channel("x", RTCDataChannelInit::default())
-    .unwrap();
-  let offer = a.create_offer(false).unwrap();
-  a.set_local_description("offer", offer).unwrap();
-  wait_for(&a, &mut ea, gathered).await;
-  b.set_remote_description("offer", a.local_description().unwrap().1)
-    .unwrap();
-  let answer = b.create_answer().unwrap();
-  b.set_local_description("answer", answer).unwrap();
-  wait_for(&b, &mut eb, gathered).await;
-  let answer = without_candidates(&b.local_description().unwrap().1);
-  a.set_remote_description("answer", answer).unwrap();
-  let found = tokio::time::timeout(Duration::from_secs(10), async {
-    while gate.asked(ReachKind::SendTo).is_empty() {
-      tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+  run_local(async {
+    // A learns B only from B's checks (peer-reflexive): its answers are the
+    // first datagrams to a new address.
+    let gate = allow_all();
+    let a = peer(gate.clone(), Rc::new(PlainNetIo));
+    let b = remote();
+    let (mut ea, mut eb) = (Vec::new(), Vec::new());
+    a.create_data_channel("x", RTCDataChannelInit::default())
+      .unwrap();
+    let offer = a.create_offer(false).unwrap();
+    a.set_local_description("offer", offer).unwrap();
+    wait_for(&a, &mut ea, gathered).await;
+    b.set_remote_description("offer", a.local_description().unwrap().1)
+      .unwrap();
+    let answer = b.create_answer().unwrap();
+    b.set_local_description("answer", answer).unwrap();
+    wait_for(&b, &mut eb, gathered).await;
+    let answer = without_candidates(&b.local_description().unwrap().1);
+    a.set_remote_description("answer", answer).unwrap();
+    let found = tokio::time::timeout(Duration::from_secs(10), async {
+      while gate.asked(ReachKind::SendTo).is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+      }
+    })
+    .await;
+    assert!(found.is_ok(), "asked {:?}", gate.kinds());
+    a.close();
+    b.close();
   })
   .await;
-  assert!(found.is_ok(), "asked {:?}", gate.kinds());
-  a.close();
-  b.close();
 }
 
 fn tcp_network(gate: &dyn NetGate, io: &dyn NetIo) -> Rc<Network> {
@@ -984,112 +1031,119 @@ fn tcp_network(gate: &dyn NetGate, io: &dyn NetIo) -> Rc<Network> {
 
 #[tokio::test]
 async fn reach_kind_tcp_dial() {
-  let io = Rc::new(CountingNetIo::default());
-  let gate = allow_all();
-  let net_a = tcp_network(&*gate, &*io);
-  let net_b = tcp_network(&*allow_all(), &PlainNetIo);
-  assert_eq!(io.count("bind_tcp"), 1);
-  let a = Peer::new(
-    PeerOptions {
-      network: Some(net_a.clone()),
-      ..Default::default()
-    },
-    gate.clone(),
-    io.clone(),
-  )
-  .unwrap();
-  let b = Peer::new(
-    PeerOptions {
-      network: Some(net_b.clone()),
-      ..Default::default()
-    },
-    allow_all(),
-    Rc::new(PlainNetIo),
-  )
-  .unwrap();
-  let (mut ea, mut eb) = (Vec::new(), Vec::new());
-  a.create_data_channel("tcp", RTCDataChannelInit::default())
+  run_local(async {
+    let io = Rc::new(CountingNetIo::default());
+    let gate = allow_all();
+    let net_a = tcp_network(&*gate, &*io);
+    let net_b = tcp_network(&*allow_all(), &PlainNetIo);
+    assert_eq!(io.count("bind_tcp"), 1);
+    let a = Peer::new(
+      PeerOptions {
+        network: Some(net_a.clone()),
+        ..Default::default()
+      },
+      gate.clone(),
+      io.clone(),
+    )
     .unwrap();
-  let offer = a.create_offer(false).unwrap();
-  a.set_local_description("offer", offer).unwrap();
-  wait_for(&a, &mut ea, gathered).await;
-  // A dials: B sees only A's active candidate, A only B's passive one.
-  let keep = |sdp: &str, keep: &str| -> String {
-    sdp
-      .split_inclusive('\n')
-      .filter(|l| !l.starts_with("a=candidate:") || l.contains(keep))
-      .collect()
-  };
-  let offer = keep(&a.local_description().unwrap().1, "tcptype active");
-  b.set_remote_description("offer", offer).unwrap();
-  let answer = b.create_answer().unwrap();
-  b.set_local_description("answer", answer).unwrap();
-  wait_for(&b, &mut eb, gathered).await;
-  let answer = keep(&b.local_description().unwrap().1, "tcptype passive");
-  a.set_remote_description("answer", answer).unwrap();
-  let open = |e: &JsEvent| matches!(e, JsEvent::DataChannelOpen { .. });
-  wait_for(&a, &mut ea, open).await;
-  let dials = gate.asked(ReachKind::TcpDial);
-  assert!(!dials.is_empty(), "asked {:?}", gate.kinds());
-  assert!(dials.iter().all(|r| r.proto == rtci_host::Proto::Tcp));
-  assert!(io.count("connect_tcp") >= 1);
-  assert!(
-    io.calls
-      .borrow()
-      .iter()
-      .filter(|(c, _)| *c == "connect_tcp")
-      .all(|(_, r)| r.kind == ReachKind::TcpDial)
-  );
-  io.assert_tokens_matched();
-  a.close();
-  b.close();
-  net_a.close();
-  net_b.close();
+    let b = Peer::new(
+      PeerOptions {
+        network: Some(net_b.clone()),
+        ..Default::default()
+      },
+      allow_all(),
+      Rc::new(PlainNetIo),
+    )
+    .unwrap();
+    let (mut ea, mut eb) = (Vec::new(), Vec::new());
+    a.create_data_channel("tcp", RTCDataChannelInit::default())
+      .unwrap();
+    let offer = a.create_offer(false).unwrap();
+    a.set_local_description("offer", offer).unwrap();
+    wait_for(&a, &mut ea, gathered).await;
+    // A dials: B sees only A's active candidate, A only B's passive one.
+    let keep = |sdp: &str, keep: &str| -> String {
+      sdp
+        .split_inclusive('\n')
+        .filter(|l| !l.starts_with("a=candidate:") || l.contains(keep))
+        .collect()
+    };
+    let offer = keep(&a.local_description().unwrap().1, "tcptype active");
+    b.set_remote_description("offer", offer).unwrap();
+    let answer = b.create_answer().unwrap();
+    b.set_local_description("answer", answer).unwrap();
+    wait_for(&b, &mut eb, gathered).await;
+    let answer = keep(&b.local_description().unwrap().1, "tcptype passive");
+    a.set_remote_description("answer", answer).unwrap();
+    let open = |e: &JsEvent| matches!(e, JsEvent::DataChannelOpen { .. });
+    wait_for(&a, &mut ea, open).await;
+    let dials = gate.asked(ReachKind::TcpDial);
+    assert!(!dials.is_empty(), "asked {:?}", gate.kinds());
+    assert!(dials.iter().all(|r| r.proto == rtci_host::Proto::Tcp));
+    assert!(io.count("connect_tcp") >= 1);
+    assert!(
+      io.calls
+        .borrow()
+        .iter()
+        .filter(|(c, _)| *c == "connect_tcp")
+        .all(|(_, r)| r.kind == ReachKind::TcpDial)
+    );
+    io.assert_tokens_matched();
+    a.close();
+    b.close();
+    net_a.close();
+    net_b.close();
+  })
+  .await;
 }
 
 #[tokio::test]
 async fn reach_kind_mdns() {
-  let io = Rc::new(CountingNetIo::default());
-  let gate = Rc::new(RecordingGate {
-    interfaces: true,
-    deny: vec![ReachKind::Mdns],
-    ..Default::default()
-  });
-  // No port and no TCP port: the network binds nothing.
-  let net = Network::new(
-    NetworkOptions::parse(NetworkArg {
-      mdns: Some(true),
+  run_local(async {
+    let io = Rc::new(CountingNetIo::default());
+    let gate = Rc::new(RecordingGate {
+      interfaces: true,
+      deny: vec![ReachKind::Mdns],
       ..Default::default()
-    })
-    .unwrap(),
-    &*gate,
-    &*io,
-  )
-  .unwrap();
-  let a = Peer::new(
-    PeerOptions {
-      network: Some(net.clone()),
-      ..Default::default()
-    },
-    gate.clone(),
-    io.clone(),
-  )
-  .unwrap();
-  let asked = gate.asked(ReachKind::Mdns);
-  assert_eq!(asked.len(), 1, "stops at the first refusal: {asked:?}");
-  assert_eq!(asked[0].dir, Direction::Listen);
-  assert_eq!(io.count("bind_mdns"), 0);
-  let batch = a.next_events().await.unwrap();
-  assert!(batch.iter().any(|e| matches!(
+    });
+    // No port and no TCP port: the network binds nothing.
+    let net = Network::new(
+      NetworkOptions::parse(NetworkArg {
+        mdns: Some(true),
+        ..Default::default()
+      })
+      .unwrap(),
+      &*gate,
+      &*io,
+    )
+    .unwrap();
+    let a = Peer::new(
+      PeerOptions {
+        network: Some(net.clone()),
+        ..Default::default()
+      },
+      gate.clone(),
+      io.clone(),
+    )
+    .unwrap();
+    let asked = gate.asked(ReachKind::Mdns);
+    assert_eq!(asked.len(), 1, "stops at the first refusal: {asked:?}");
+    assert_eq!(asked[0].dir, Direction::Listen);
+    assert_eq!(io.count("bind_mdns"), 0);
+    let batch = a.next_events().await.unwrap();
+    assert!(batch.iter().any(|e| matches!(
     e,
     JsEvent::IceCandidateError { error_text, .. } if error_text.contains("mDNS")
   )));
-  a.close();
-  net.close();
+    a.close();
+    net.close();
+  })
+  .await;
 }
 
 #[tokio::test]
 async fn reach_kind_mdns_asked_when_a_name_needs_resolving() {
+  run_local(async {
   // An asynchronous gate hasn't answered at construction: the connection
   // asks again for the first `.local` candidate, and binds nothing on a
   // refusal.
@@ -1116,6 +1170,8 @@ async fn reach_kind_mdns_asked_when_a_name_needs_resolving() {
   outcome(&a, &mut seen, op).await.unwrap();
   assert_eq!(io.count("bind_mdns"), 0);
   a.close();
+  })
+  .await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1124,69 +1180,78 @@ async fn reach_kind_mdns_asked_when_a_name_needs_resolving() {
 
 #[tokio::test]
 async fn event_shapes() {
-  let mut front = Front::new();
-  let a = peer(front.gate(), Rc::new(PlainNetIo));
-  let (_b, sdp) = offer(false).await;
-  let mut seen = Vec::new();
-  let op = a.set_remote_description("offer", sdp).unwrap();
-  outcome(&a, &mut seen, op).await.unwrap();
-  let ok = serde_json::to_value(
-    seen
-      .iter()
-      .find(|e| matches!(e, JsEvent::OpDone { .. }))
-      .unwrap(),
-  )
-  .unwrap();
-  assert_eq!(ok, serde_json::json!({ "type": "opdone", "op": op }));
-  let op = add_candidate(&a, &candidate("[::1]:40000".parse().unwrap()));
-  let req = front.next(kind("remoteCandidate")).await;
-  assert_eq!(
-    serde_json::to_value(&req).unwrap(),
-    serde_json::json!({
-      "type": "gaterequest",
-      "ticket": req.ticket,
-      "kind": "remoteCandidate",
-      "dir": "connect",
-      "proto": "udp",
-      "host": "::1",
-      "port": 40000,
-      "resolvedFrom": null,
-    })
-  );
-  front
-    .gate
-    .answer(req.ticket, Verdict::Deny("refused".to_string()));
-  not_capable(outcome(&a, &mut seen, op).await);
-  let done = seen
-    .iter()
-    .find(|e| matches!(e, JsEvent::OpDone { op: id, .. } if *id == op))
+  run_local(async {
+    let mut front = Front::new();
+    let a = peer(front.gate(), Rc::new(PlainNetIo));
+    let (_b, sdp) = offer(false).await;
+    let mut seen = Vec::new();
+    let op = a.set_remote_description("offer", sdp).unwrap();
+    outcome(&a, &mut seen, op).await.unwrap();
+    let ok = serde_json::to_value(
+      seen
+        .iter()
+        .find(|e| matches!(e, JsEvent::OpDone { .. }))
+        .unwrap(),
+    )
     .unwrap();
-  assert_eq!(
-    serde_json::to_value(done).unwrap(),
-    serde_json::json!({
-      "type": "opdone",
-      "op": op,
-      "error": { "kind": "NotCapable", "message": "refused" },
-    })
-  );
-  a.close();
-  // The interface-list question.
-  let front = Front::new();
-  let c = peer(front.gate(), Rc::new(PlainNetIo));
-  let mut front = front;
-  let req = front.next(kind("interfaces")).await;
-  assert_eq!(
-    serde_json::to_value(&req).unwrap(),
-    serde_json::json!({
-      "type": "gaterequest",
-      "ticket": req.ticket,
-      "kind": "interfaces",
-      "dir": null,
-      "proto": null,
-      "host": null,
-      "port": null,
-      "resolvedFrom": null,
-    })
-  );
-  c.close();
+    assert_eq!(ok, serde_json::json!({ "type": "opdone", "op": op }));
+    let op = add_candidate(&a, &candidate("[::1]:40000".parse().unwrap()));
+    let req = front.next(kind("remoteCandidate")).await;
+    assert_eq!(
+      serde_json::to_value(&req).unwrap(),
+      serde_json::json!({
+        "type": "gaterequest",
+        "ticket": req.ticket,
+        "kind": "remoteCandidate",
+        "dir": "connect",
+        "proto": "udp",
+        "host": "::1",
+        "port": 40000,
+        "resolvedFrom": null,
+      })
+    );
+    front
+      .gate
+      .answer(req.ticket, Verdict::Deny("refused".to_string()));
+    not_capable(outcome(&a, &mut seen, op).await);
+    let done = seen
+      .iter()
+      .find(|e| matches!(e, JsEvent::OpDone { op: id, .. } if *id == op))
+      .unwrap();
+    assert_eq!(
+      serde_json::to_value(done).unwrap(),
+      serde_json::json!({
+        "type": "opdone",
+        "op": op,
+        "error": { "kind": "NotCapable", "message": "refused" },
+      })
+    );
+    a.close();
+    // The interface-list question.
+    let front = Front::new();
+    let c = peer(front.gate(), Rc::new(PlainNetIo));
+    let mut front = front;
+    let req = front.next(kind("interfaces")).await;
+    assert_eq!(
+      serde_json::to_value(&req).unwrap(),
+      serde_json::json!({
+        "type": "gaterequest",
+        "ticket": req.ticket,
+        "kind": "interfaces",
+        "dir": null,
+        "proto": null,
+        "host": null,
+        "port": null,
+        "resolvedFrom": null,
+      })
+    );
+    c.close();
+  })
+  .await;
+}
+
+/// Runs an async test body inside a [`tokio::task::LocalSet`] so
+/// `!Send` tasks work identically with and without `deno-runtime`.
+async fn run_local<F: std::future::Future>(f: F) -> F::Output {
+  tokio::task::LocalSet::new().run_until(f).await
 }

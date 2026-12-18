@@ -195,6 +195,7 @@ async fn wait_messages(
 
 #[tokio::test]
 async fn loopback_data_channel_both_ways() {
+  run_local(async {
   let (a, b, id, mut ea, mut eb) = connect(reliable()).await;
   let remote = eb
     .iter()
@@ -247,79 +248,88 @@ async fn loopback_data_channel_both_ways() {
   a.close();
   b.close();
   assert!(a.next_events().await.is_none() || a.next_events().await.is_none());
+  })
+  .await;
 }
 
 #[tokio::test]
 async fn loopback_large_and_ordered_messages() {
-  let (a, b, id, _ea, mut eb) = connect(reliable()).await;
-  // The largest message the connection takes (both sides offer 256 KiB),
-  // then 200 small ones whose order must survive; one byte more is a
-  // TypeError and is never buffered.
-  let max = a.max_message_size().expect("SCTP is up") as usize;
-  assert_eq!(max, 262_144, "both sides take 256 KiB messages");
-  let big: Vec<u8> = (0..max as u32).map(|i| (i % 251) as u8).collect();
-  let too_big = vec![0u8; max + 1];
-  assert!(matches!(
-    a.send(id, false, &too_big),
-    Err(Error {
-      kind: ErrorKind::Type,
-      ..
-    })
-  ));
-  let buffered = a.send(id, false, &big).unwrap();
-  assert!(buffered as usize >= big.len(), "bufferedAmount {buffered}");
-  for i in 0..200u32 {
-    a.send(id, true, i.to_string().as_bytes()).unwrap();
-  }
-  let got = wait_messages(&b, &mut eb, 201).await;
-  assert_eq!(got[0].1.len(), big.len());
-  assert_eq!(got[0].1, big);
-  for (i, (text, data)) in got[1..].iter().enumerate() {
-    assert!(text);
-    assert_eq!(data, i.to_string().as_bytes());
-  }
-  a.close();
-  b.close();
+  run_local(async {
+    let (a, b, id, _ea, mut eb) = connect(reliable()).await;
+    // The largest message the connection takes (both sides offer 256 KiB),
+    // then 200 small ones whose order must survive; one byte more is a
+    // TypeError and is never buffered.
+    let max = a.max_message_size().expect("SCTP is up") as usize;
+    assert_eq!(max, 262_144, "both sides take 256 KiB messages");
+    let big: Vec<u8> = (0..max as u32).map(|i| (i % 251) as u8).collect();
+    let too_big = vec![0u8; max + 1];
+    assert!(matches!(
+      a.send(id, false, &too_big),
+      Err(Error {
+        kind: ErrorKind::Type,
+        ..
+      })
+    ));
+    let buffered = a.send(id, false, &big).unwrap();
+    assert!(buffered as usize >= big.len(), "bufferedAmount {buffered}");
+    for i in 0..200u32 {
+      a.send(id, true, i.to_string().as_bytes()).unwrap();
+    }
+    let got = wait_messages(&b, &mut eb, 201).await;
+    assert_eq!(got[0].1.len(), big.len());
+    assert_eq!(got[0].1, big);
+    for (i, (text, data)) in got[1..].iter().enumerate() {
+      assert!(text);
+      assert_eq!(data, i.to_string().as_bytes());
+    }
+    a.close();
+    b.close();
+  })
+  .await;
 }
 
 #[tokio::test]
 async fn loopback_unordered_unreliable_channel() {
-  let (a, b, id, _ea, mut eb) = connect(
-    RTCDataChannelInit::new()
-      .with_ordered(false)
-      .with_max_retransmits(0),
-  )
+  run_local(async {
+    let (a, b, id, _ea, mut eb) = connect(
+      RTCDataChannelInit::new()
+        .with_ordered(false)
+        .with_max_retransmits(0),
+    )
+    .await;
+    let remote = eb
+      .iter()
+      .find_map(|e| match e {
+        JsEvent::DataChannelOpen {
+          ordered,
+          max_retransmits,
+          ..
+        } => Some((*ordered, *max_retransmits)),
+        _ => None,
+      })
+      .unwrap();
+    // Both come through DCEP's channel type and reliability parameter.
+    assert_eq!(remote, (false, Some(0)));
+    for i in 0..50u32 {
+      a.send(id, false, &i.to_be_bytes()).unwrap();
+    }
+    // Loopback loses nothing; arrival order is not asserted.
+    let mut got: Vec<u32> = wait_messages(&b, &mut eb, 50)
+      .await
+      .into_iter()
+      .map(|(_, d)| u32::from_be_bytes(d.try_into().unwrap()))
+      .collect();
+    got.sort_unstable();
+    assert_eq!(got, (0..50).collect::<Vec<_>>());
+    a.close();
+    b.close();
+  })
   .await;
-  let remote = eb
-    .iter()
-    .find_map(|e| match e {
-      JsEvent::DataChannelOpen {
-        ordered,
-        max_retransmits,
-        ..
-      } => Some((*ordered, *max_retransmits)),
-      _ => None,
-    })
-    .unwrap();
-  // Both come through DCEP's channel type and reliability parameter.
-  assert_eq!(remote, (false, Some(0)));
-  for i in 0..50u32 {
-    a.send(id, false, &i.to_be_bytes()).unwrap();
-  }
-  // Loopback loses nothing; arrival order is not asserted.
-  let mut got: Vec<u32> = wait_messages(&b, &mut eb, 50)
-    .await
-    .into_iter()
-    .map(|(_, d)| u32::from_be_bytes(d.try_into().unwrap()))
-    .collect();
-  got.sort_unstable();
-  assert_eq!(got, (0..50).collect::<Vec<_>>());
-  a.close();
-  b.close();
 }
 
 #[tokio::test]
 async fn close_releases_sockets_and_ends_events() {
+  run_local(async {
   let (a, b, id, _ea, mut eb) = connect(reliable()).await;
   a.close();
   // The remote side sees its channel close once the association goes.
@@ -344,66 +354,72 @@ async fn close_releases_sockets_and_ends_events() {
   ));
   b.close();
   b.close(); // idempotent
+  })
+  .await;
 }
 
 #[tokio::test]
 async fn refused_remote_candidate_rejects() {
-  let refused: SocketAddr = "127.0.0.1:40000".parse().unwrap();
-  let a = test_peer(
-    PeerOptions::default(),
-    Rc::new(LoopbackGuard {
-      refuse: Some(refused),
-    }),
-  )
-  .unwrap();
-  let b = new_peer();
-  b.create_data_channel("x", reliable()).unwrap();
-  let offer = b.create_offer(false).unwrap();
-  b.set_local_description("offer", offer.clone()).unwrap();
-  let op = a.set_remote_description("offer", offer).unwrap();
-  op_outcome(&a, op).unwrap();
-  let op = a
-    .add_ice_candidate(
-      "candidate:1 1 udp 2130706431 127.0.0.1 40000 typ host".to_string(),
-      Some("0".to_string()),
-      Some(0),
-      None,
+  run_local(async {
+    let refused: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+    let a = test_peer(
+      PeerOptions::default(),
+      Rc::new(LoopbackGuard {
+        refuse: Some(refused),
+      }),
     )
     .unwrap();
-  // Refused through the operation's `opdone` (two-phase), not the call.
-  let err = op_outcome(&a, op).unwrap_err();
-  assert!(
-    matches!(
-      err,
-      Error {
-        kind: ErrorKind::NotCapable,
-        ..
-      }
-    ),
-    "{err:?}"
-  );
-  // mDNS and TCP candidates are accepted and skipped.
-  let op = a
-    .add_ice_candidate(
-      "candidate:2 1 udp 2130706431 0a1b2c3d.local 40001 typ host".to_string(),
-      Some("0".to_string()),
-      Some(0),
-      None,
-    )
-    .unwrap();
-  op_outcome(&a, op).unwrap();
-  let op = a
-    .add_ice_candidate(
-      "candidate:3 1 tcp 2130706431 127.0.0.1 9 typ host tcptype active"
-        .to_string(),
-      Some("0".to_string()),
-      Some(0),
-      None,
-    )
-    .unwrap();
-  op_outcome(&a, op).unwrap();
-  a.close();
-  b.close();
+    let b = new_peer();
+    b.create_data_channel("x", reliable()).unwrap();
+    let offer = b.create_offer(false).unwrap();
+    b.set_local_description("offer", offer.clone()).unwrap();
+    let op = a.set_remote_description("offer", offer).unwrap();
+    op_outcome(&a, op).unwrap();
+    let op = a
+      .add_ice_candidate(
+        "candidate:1 1 udp 2130706431 127.0.0.1 40000 typ host".to_string(),
+        Some("0".to_string()),
+        Some(0),
+        None,
+      )
+      .unwrap();
+    // Refused through the operation's `opdone` (two-phase), not the call.
+    let err = op_outcome(&a, op).unwrap_err();
+    assert!(
+      matches!(
+        err,
+        Error {
+          kind: ErrorKind::NotCapable,
+          ..
+        }
+      ),
+      "{err:?}"
+    );
+    // mDNS and TCP candidates are accepted and skipped.
+    let op = a
+      .add_ice_candidate(
+        "candidate:2 1 udp 2130706431 0a1b2c3d.local 40001 typ host"
+          .to_string(),
+        Some("0".to_string()),
+        Some(0),
+        None,
+      )
+      .unwrap();
+    op_outcome(&a, op).unwrap();
+    let op = a
+      .add_ice_candidate(
+        "candidate:3 1 tcp 2130706431 127.0.0.1 9 typ host tcptype active"
+          .to_string(),
+        Some("0".to_string()),
+        Some(0),
+        None,
+      )
+      .unwrap();
+    op_outcome(&a, op).unwrap();
+    a.close();
+    b.close();
+  })
+  .await;
 }
 
 #[test]
@@ -493,39 +509,44 @@ fn related_addresses_are_redacted() {
 // acknowledgement, which the engine's back-pressure then waits for).
 #[tokio::test]
 async fn sent_bytes_are_reported_as_sctp_transmits_them() {
-  let (a, b, id, mut ea, _eb) = connect(reliable()).await;
-  const TOTAL: usize = 64 * 16 * 1024;
-  for _ in 0..64 {
-    a.send(id, false, &[7u8; 16 * 1024]).unwrap();
-  }
-  assert!(a.buffered_amount(id) > 1024);
-  let reported = |events: &[JsEvent]| -> f64 {
-    events
-      .iter()
-      .map(|e| match e {
-        JsEvent::DataChannelSent { channel, bytes } if *channel == id => *bytes,
-        _ => 0.0,
-      })
-      .sum()
-  };
-  ea.clear();
-  tokio::time::timeout(Duration::from_secs(20), async {
-    while reported(&ea) < TOTAL as f64 {
-      ea.extend(a.next_events().await.expect("peer closed"));
+  run_local(async {
+    let (a, b, id, mut ea, _eb) = connect(reliable()).await;
+    const TOTAL: usize = 64 * 16 * 1024;
+    for _ in 0..64 {
+      a.send(id, false, &[7u8; 16 * 1024]).unwrap();
     }
+    assert!(a.buffered_amount(id) > 1024);
+    let reported = |events: &[JsEvent]| -> f64 {
+      events
+        .iter()
+        .map(|e| match e {
+          JsEvent::DataChannelSent { channel, bytes } if *channel == id => {
+            *bytes
+          }
+          _ => 0.0,
+        })
+        .sum()
+    };
+    ea.clear();
+    tokio::time::timeout(Duration::from_secs(20), async {
+      while reported(&ea) < TOTAL as f64 {
+        ea.extend(a.next_events().await.expect("peer closed"));
+      }
+    })
+    .await
+    .expect("every byte is reported sent");
+    assert_eq!(reported(&ea), TOTAL as f64, "not more than was sent");
+    tokio::time::timeout(Duration::from_secs(20), async {
+      while a.buffered_amount(id) > 0 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+      }
+    })
+    .await
+    .expect("the engine's back-pressure drains");
+    a.close();
+    b.close();
   })
-  .await
-  .expect("every byte is reported sent");
-  assert_eq!(reported(&ea), TOTAL as f64, "not more than was sent");
-  tokio::time::timeout(Duration::from_secs(20), async {
-    while a.buffered_amount(id) > 0 {
-      tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-  })
-  .await
-  .expect("the engine's back-pressure drains");
-  a.close();
-  b.close();
+  .await;
 }
 
 // A close right after sends follows them: the peer receives every message,
@@ -533,33 +554,36 @@ async fn sent_bytes_are_reported_as_sctp_transmits_them() {
 // of data still in the engine's pipeline).
 #[tokio::test]
 async fn close_after_send_delivers_the_data_first() {
-  let (a, b, id, _ea, mut eb) = connect(reliable()).await;
-  for _ in 0..16 {
-    a.send(id, false, &[7u8; 16 * 1024]).unwrap();
-  }
-  a.close_data_channel(id);
-  eb.clear();
-  tokio::time::timeout(Duration::from_secs(20), async {
-    while !eb
-      .iter()
-      .any(|e| matches!(e, JsEvent::DataChannelClose { .. }))
-    {
-      eb.extend(b.next_events().await.expect("peer closed"));
+  run_local(async {
+    let (a, b, id, _ea, mut eb) = connect(reliable()).await;
+    for _ in 0..16 {
+      a.send(id, false, &[7u8; 16 * 1024]).unwrap();
     }
+    a.close_data_channel(id);
+    eb.clear();
+    tokio::time::timeout(Duration::from_secs(20), async {
+      while !eb
+        .iter()
+        .any(|e| matches!(e, JsEvent::DataChannelClose { .. }))
+      {
+        eb.extend(b.next_events().await.expect("peer closed"));
+      }
+    })
+    .await
+    .expect("the channel closes");
+    let close_at = eb
+      .iter()
+      .position(|e| matches!(e, JsEvent::DataChannelClose { .. }))
+      .unwrap();
+    let received: usize = messages(&eb[..close_at])
+      .iter()
+      .map(|(_, data)| data.len())
+      .sum();
+    assert_eq!(received, 16 * 16 * 1024);
+    a.close();
+    b.close();
   })
-  .await
-  .expect("the channel closes");
-  let close_at = eb
-    .iter()
-    .position(|e| matches!(e, JsEvent::DataChannelClose { .. }))
-    .unwrap();
-  let received: usize = messages(&eb[..close_at])
-    .iter()
-    .map(|(_, data)| data.len())
-    .sum();
-  assert_eq!(received, 16 * 16 * 1024);
-  a.close();
-  b.close();
+  .await;
 }
 
 #[test]
@@ -905,81 +929,93 @@ async fn ice_tcp_round_trip(
 
 #[tokio::test]
 async fn ice_tcp_offerer_listens_answerer_dials() {
-  // A (offering, controlling) keeps only its passive candidate, B only its
-  // active one: B dials A's listener and A's agent learns B as a
-  // peer-reflexive active candidate.
-  ice_tcp_round_trip(
-    |l| !is_udp(l) && l.contains("tcptype passive"),
-    |l| !is_udp(l) && l.contains("tcptype active"),
-  )
+  run_local(async {
+    // A (offering, controlling) keeps only its passive candidate, B only its
+    // active one: B dials A's listener and A's agent learns B as a
+    // peer-reflexive active candidate.
+    ice_tcp_round_trip(
+      |l| !is_udp(l) && l.contains("tcptype passive"),
+      |l| !is_udp(l) && l.contains("tcptype active"),
+    )
+    .await;
+  })
   .await;
 }
 
 #[tokio::test]
 async fn ice_tcp_offerer_dials_answerer_listens() {
-  ice_tcp_round_trip(
-    |l| !is_udp(l) && l.contains("tcptype active"),
-    |l| !is_udp(l) && l.contains("tcptype passive"),
-  )
+  run_local(async {
+    ice_tcp_round_trip(
+      |l| !is_udp(l) && l.contains("tcptype active"),
+      |l| !is_udp(l) && l.contains("tcptype passive"),
+    )
+    .await;
+  })
   .await;
 }
 
 #[tokio::test]
 async fn ice_tcp_listener_closes_streams_that_are_not_ice() {
-  use tokio::io::AsyncReadExt;
-  use tokio::io::AsyncWriteExt;
-  let net = loopback_network(Some(0));
-  let addr: SocketAddr = net.tcp_addresses()[0].parse().unwrap();
-  let closed = |mut s: tokio::net::TcpStream| async move {
-    let mut buf = [0u8; 16];
-    tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf))
-      .await
-      .map(|r| matches!(r, Ok(0) | Err(_)))
-      .unwrap_or(false)
-  };
-  // Not STUN.
-  let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-  s.write_all(&[0, 4, 22, 254, 253, 0]).await.unwrap();
-  assert!(
-    closed(s).await,
-    "a DTLS-looking first frame closes the stream"
-  );
-  // A binding request for a ufrag no connection has.
-  let mut req = vec![0x00, 0x01, 0x00, 0x10, 0x21, 0x12, 0xa4, 0x42];
-  req.extend_from_slice(&[7u8; 12]);
-  req.extend_from_slice(&[0x00, 0x06, 0x00, 0x09]);
-  req.extend_from_slice(b"nope:peer\0\0\0");
-  let mut framed = (req.len() as u16).to_be_bytes().to_vec();
-  framed.extend_from_slice(&req);
-  let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-  s.write_all(&framed).await.unwrap();
-  assert!(closed(s).await, "an unknown ufrag closes the stream");
-  // A frame longer than a binding request could be.
-  let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-  s.write_all(&[0xff, 0xff]).await.unwrap();
-  s.write_all(&[0u8; 4096]).await.unwrap();
-  assert!(
-    closed(s).await,
-    "an oversized first frame closes the stream"
-  );
-  net.close();
+  run_local(async {
+    use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWriteExt;
+    let net = loopback_network(Some(0));
+    let addr: SocketAddr = net.tcp_addresses()[0].parse().unwrap();
+    let closed = |mut s: tokio::net::TcpStream| async move {
+      let mut buf = [0u8; 16];
+      tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf))
+        .await
+        .map(|r| matches!(r, Ok(0) | Err(_)))
+        .unwrap_or(false)
+    };
+    // Not STUN.
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    s.write_all(&[0, 4, 22, 254, 253, 0]).await.unwrap();
+    assert!(
+      closed(s).await,
+      "a DTLS-looking first frame closes the stream"
+    );
+    // A binding request for a ufrag no connection has.
+    let mut req = vec![0x00, 0x01, 0x00, 0x10, 0x21, 0x12, 0xa4, 0x42];
+    req.extend_from_slice(&[7u8; 12]);
+    req.extend_from_slice(&[0x00, 0x06, 0x00, 0x09]);
+    req.extend_from_slice(b"nope:peer\0\0\0");
+    let mut framed = (req.len() as u16).to_be_bytes().to_vec();
+    framed.extend_from_slice(&req);
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    s.write_all(&framed).await.unwrap();
+    assert!(closed(s).await, "an unknown ufrag closes the stream");
+    // A frame longer than a binding request could be.
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    s.write_all(&[0xff, 0xff]).await.unwrap();
+    s.write_all(&[0u8; 4096]).await.unwrap();
+    assert!(
+      closed(s).await,
+      "an oversized first frame closes the stream"
+    );
+    net.close();
+  })
+  .await;
 }
 
 #[tokio::test]
 async fn ice_tcp_needs_a_tcp_network() {
-  // Without `tcpPort` nothing about TCP changes: no TCP candidates, and the
-  // peer's are skipped.
-  let net = loopback_network(None);
-  let a = peer_on(&net);
-  let mut ea = Vec::new();
-  a.create_data_channel("x", reliable()).unwrap();
-  let offer = a.create_offer(false).unwrap();
-  a.set_local_description("offer", offer).unwrap();
-  wait_for(&a, &mut ea, gathered).await;
-  let (_, sdp) = a.local_description().unwrap();
-  assert!(!sdp.contains(" tcp "), "{sdp}");
-  a.close();
-  net.close();
+  run_local(async {
+    // Without `tcpPort` nothing about TCP changes: no TCP candidates, and the
+    // peer's are skipped.
+    let net = loopback_network(None);
+    let a = peer_on(&net);
+    let mut ea = Vec::new();
+    a.create_data_channel("x", reliable()).unwrap();
+    let offer = a.create_offer(false).unwrap();
+    a.set_local_description("offer", offer).unwrap();
+    wait_for(&a, &mut ea, gathered).await;
+    let (_, sdp) = a.local_description().unwrap();
+    assert!(!sdp.contains(" tcp "), "{sdp}");
+    a.close();
+    net.close();
+  })
+  .await;
 }
 
 /// mDNS between two connections on this machine's LAN address: A publishes
@@ -993,82 +1029,85 @@ async fn ice_tcp_needs_a_tcp_network() {
 #[tokio::test]
 #[ignore = "binds 0.0.0.0:5353 and uses IPv4 multicast; CI's webrtc-mdns job runs it with --ignored"]
 async fn mdns_host_candidates_resolve_between_peers() {
-  use crate::net::NetworkArg;
-  use crate::net::NetworkOptions;
-  struct LanGuard;
-  impl NetGate for LanGuard {
-    fn decide(&self, _reach: &Reach) -> Option<Verdict> {
-      Some(Verdict::Allow)
+  run_local(async {
+    use crate::net::NetworkArg;
+    use crate::net::NetworkOptions;
+    struct LanGuard;
+    impl NetGate for LanGuard {
+      fn decide(&self, _reach: &Reach) -> Option<Verdict> {
+        Some(Verdict::Allow)
+      }
+      fn interfaces(&self) -> Option<Verdict> {
+        Some(Verdict::Allow)
+      }
     }
-    fn interfaces(&self) -> Option<Verdict> {
-      Some(Verdict::Allow)
-    }
-  }
-  let options = |mdns| {
-    NetworkOptions::parse(NetworkArg {
-      include_loopback: false,
-      mdns,
-      ..Default::default()
-    })
-    .unwrap()
-  };
-  let net_a =
-    crate::net::Network::new(options(Some(true)), &LanGuard, &PlainNetIo)
-      .unwrap();
-  let net_b =
-    crate::net::Network::new(options(None), &LanGuard, &PlainNetIo).unwrap();
-  let new = |net: &Rc<crate::net::Network>| {
-    test_peer(
-      PeerOptions {
-        network: Some(net.clone()),
+    let options = |mdns| {
+      NetworkOptions::parse(NetworkArg {
+        include_loopback: false,
+        mdns,
         ..Default::default()
-      },
-      Rc::new(LanGuard),
-    )
-    .unwrap()
-  };
-  let (a, b) = (new(&net_a), new(&net_b));
-  let (mut ea, mut eb) = (Vec::new(), Vec::new());
-  let (id, _) = a.create_data_channel("mdns", reliable()).unwrap();
-  let offer = a.create_offer(false).unwrap();
-  a.set_local_description("offer", offer).unwrap();
-  wait_for(&a, &mut ea, gathered).await;
-  let (_, sdp) = a.local_description().unwrap();
-  let host_lines: Vec<&str> = sdp
-    .lines()
-    .filter(|l| l.starts_with("a=candidate:") && l.contains("typ host"))
-    .collect();
-  assert!(!host_lines.is_empty(), "{sdp}");
-  for line in &host_lines {
-    let address = line.split_ascii_whitespace().nth(4).unwrap();
-    assert!(address.ends_with(".local"), "published by name: {line}");
-  }
-  b.set_remote_description("offer", sdp).unwrap();
-  let answer = b.create_answer().unwrap();
-  b.set_local_description("answer", answer).unwrap();
-  wait_for(&b, &mut eb, gathered).await;
-  let (_, sdp) = b.local_description().unwrap();
-  // B's literal host candidates are left out, so A only reaches B as the
-  // peer-reflexive source of B's checks to the name it resolved. The
-  // answer keeps its `a=end-of-candidates`: A, told that a peer with no
-  // candidate A can use is done, holds its empty check list for the RFC
-  // 8863 PAC timer (rtci 0.3) and B's check fills it. rtci 0.1 and 0.2
-  // failed the list at once there (and so did the driver's
-  // `fail_without_pairs`), so this test used to drop the line to avoid
-  // racing B's first check against that failure.
-  let answer = without(&sdp, |l| l.contains("typ host"));
-  a.set_remote_description("answer", answer).unwrap();
-  wait_for(&a, &mut ea, opened).await;
-  wait_for(&b, &mut eb, opened).await;
-  a.send(id, true, b"via mdns").unwrap();
-  assert_eq!(
-    wait_messages(&b, &mut eb, 1).await[0].1,
-    b"via mdns".to_vec()
-  );
-  a.close();
-  b.close();
-  net_a.close();
-  net_b.close();
+      })
+      .unwrap()
+    };
+    let net_a =
+      crate::net::Network::new(options(Some(true)), &LanGuard, &PlainNetIo)
+        .unwrap();
+    let net_b =
+      crate::net::Network::new(options(None), &LanGuard, &PlainNetIo).unwrap();
+    let new = |net: &Rc<crate::net::Network>| {
+      test_peer(
+        PeerOptions {
+          network: Some(net.clone()),
+          ..Default::default()
+        },
+        Rc::new(LanGuard),
+      )
+      .unwrap()
+    };
+    let (a, b) = (new(&net_a), new(&net_b));
+    let (mut ea, mut eb) = (Vec::new(), Vec::new());
+    let (id, _) = a.create_data_channel("mdns", reliable()).unwrap();
+    let offer = a.create_offer(false).unwrap();
+    a.set_local_description("offer", offer).unwrap();
+    wait_for(&a, &mut ea, gathered).await;
+    let (_, sdp) = a.local_description().unwrap();
+    let host_lines: Vec<&str> = sdp
+      .lines()
+      .filter(|l| l.starts_with("a=candidate:") && l.contains("typ host"))
+      .collect();
+    assert!(!host_lines.is_empty(), "{sdp}");
+    for line in &host_lines {
+      let address = line.split_ascii_whitespace().nth(4).unwrap();
+      assert!(address.ends_with(".local"), "published by name: {line}");
+    }
+    b.set_remote_description("offer", sdp).unwrap();
+    let answer = b.create_answer().unwrap();
+    b.set_local_description("answer", answer).unwrap();
+    wait_for(&b, &mut eb, gathered).await;
+    let (_, sdp) = b.local_description().unwrap();
+    // B's literal host candidates are left out, so A only reaches B as the
+    // peer-reflexive source of B's checks to the name it resolved. The
+    // answer keeps its `a=end-of-candidates`: A, told that a peer with no
+    // candidate A can use is done, holds its empty check list for the RFC
+    // 8863 PAC timer (rtci 0.3) and B's check fills it. rtci 0.1 and 0.2
+    // failed the list at once there (and so did the driver's
+    // `fail_without_pairs`), so this test used to drop the line to avoid
+    // racing B's first check against that failure.
+    let answer = without(&sdp, |l| l.contains("typ host"));
+    a.set_remote_description("answer", answer).unwrap();
+    wait_for(&a, &mut ea, opened).await;
+    wait_for(&b, &mut eb, opened).await;
+    a.send(id, true, b"via mdns").unwrap();
+    assert_eq!(
+      wait_messages(&b, &mut eb, 1).await[0].1,
+      b"via mdns".to_vec()
+    );
+    a.close();
+    b.close();
+    net_a.close();
+    net_b.close();
+  })
+  .await;
 }
 
 #[test]
@@ -1079,7 +1118,8 @@ fn mdns_is_off_without_its_permissions() {
     .enable_all()
     .build()
     .unwrap();
-  rt.block_on(async {
+  let local = tokio::task::LocalSet::new();
+  local.block_on(&rt, async {
     let a = new_peer();
     let b = new_peer();
     b.create_data_channel("x", reliable()).unwrap();
@@ -1192,65 +1232,71 @@ fn media_chain_delivers_key_frame_requests() {
 /// is pending, and a rollback leaves it in place.
 #[tokio::test]
 async fn description_slots_keep_the_current_pair_during_renegotiation() {
-  let (a, _b, _, _, _) = connect(reliable()).await;
-  let slots = a.descriptions();
-  assert_eq!(slots.current_local.as_ref().unwrap().0, "offer");
-  assert_eq!(slots.current_remote.as_ref().unwrap().0, "answer");
-  assert!(slots.pending_local.is_none());
-  assert!(slots.pending_remote.is_none());
-  let current = slots.current_local.unwrap().1;
+  run_local(async {
+    let (a, _b, _, _, _) = connect(reliable()).await;
+    let slots = a.descriptions();
+    assert_eq!(slots.current_local.as_ref().unwrap().0, "offer");
+    assert_eq!(slots.current_remote.as_ref().unwrap().0, "answer");
+    assert!(slots.pending_local.is_none());
+    assert!(slots.pending_remote.is_none());
+    let current = slots.current_local.unwrap().1;
 
-  let offer = a.create_offer(true).unwrap();
-  a.set_local_description("offer", offer).unwrap();
-  let slots = a.descriptions();
-  assert_eq!(slots.pending_local.as_ref().unwrap().0, "offer");
-  assert_eq!(slots.current_remote.as_ref().unwrap().0, "answer");
-  // `localDescription` is the pending one; the current one is still there.
-  assert_eq!(a.local_description(), slots.pending_local);
-  let ufrag = |sdp: &str| {
-    sdp
-      .lines()
-      .find_map(|l| l.strip_prefix("a=ice-ufrag:"))
-      .unwrap()
-      .to_string()
-  };
-  assert_eq!(ufrag(&slots.current_local.unwrap().1), ufrag(&current));
-  assert_ne!(ufrag(&slots.pending_local.unwrap().1), ufrag(&current));
+    let offer = a.create_offer(true).unwrap();
+    a.set_local_description("offer", offer).unwrap();
+    let slots = a.descriptions();
+    assert_eq!(slots.pending_local.as_ref().unwrap().0, "offer");
+    assert_eq!(slots.current_remote.as_ref().unwrap().0, "answer");
+    // `localDescription` is the pending one; the current one is still there.
+    assert_eq!(a.local_description(), slots.pending_local);
+    let ufrag = |sdp: &str| {
+      sdp
+        .lines()
+        .find_map(|l| l.strip_prefix("a=ice-ufrag:"))
+        .unwrap()
+        .to_string()
+    };
+    assert_eq!(ufrag(&slots.current_local.unwrap().1), ufrag(&current));
+    assert_ne!(ufrag(&slots.pending_local.unwrap().1), ufrag(&current));
 
-  a.set_local_description("rollback", String::new()).unwrap();
-  let slots = a.descriptions();
-  assert!(slots.pending_local.is_none());
-  assert_eq!(ufrag(&slots.current_local.unwrap().1), ufrag(&current));
+    a.set_local_description("rollback", String::new()).unwrap();
+    let slots = a.descriptions();
+    assert!(slots.pending_local.is_none());
+    assert_eq!(ufrag(&slots.current_local.unwrap().1), ufrag(&current));
+  })
+  .await;
 }
 
 /// The selected pair's candidates are stats objects of the same report, also
 /// when the remote one was learned from a connectivity check.
 #[tokio::test]
 async fn stats_selected_pair_candidates_are_in_the_report() {
-  let (a, _b, _, _, _) = connect(reliable()).await;
-  let stats = a.stats(None).unwrap();
-  let ids: Vec<&str> = stats
-    .iter()
-    .filter_map(|s| s.get("id").and_then(|v| v.as_str()))
-    .collect();
-  let pair = stats
-    .iter()
-    .find(|s| {
-      s.get("type").and_then(|v| v.as_str()) == Some("candidate-pair")
-        && s.get("nominated").and_then(|v| v.as_bool()) == Some(true)
-    })
-    .expect("a nominated pair");
-  for (member, prefix) in [
-    ("localCandidateId", "RTCLocalIceCandidate_"),
-    ("remoteCandidateId", "RTCRemoteIceCandidate_"),
-  ] {
-    let id = pair.get(member).and_then(|v| v.as_str()).unwrap();
-    let full = format!("{prefix}{id}");
-    assert!(
-      ids.contains(&id) || ids.contains(&full.as_str()),
-      "{member} {id} is not in the report: {ids:?}"
-    );
-  }
+  run_local(async {
+    let (a, _b, _, _, _) = connect(reliable()).await;
+    let stats = a.stats(None).unwrap();
+    let ids: Vec<&str> = stats
+      .iter()
+      .filter_map(|s| s.get("id").and_then(|v| v.as_str()))
+      .collect();
+    let pair = stats
+      .iter()
+      .find(|s| {
+        s.get("type").and_then(|v| v.as_str()) == Some("candidate-pair")
+          && s.get("nominated").and_then(|v| v.as_bool()) == Some(true)
+      })
+      .expect("a nominated pair");
+    for (member, prefix) in [
+      ("localCandidateId", "RTCLocalIceCandidate_"),
+      ("remoteCandidateId", "RTCRemoteIceCandidate_"),
+    ] {
+      let id = pair.get(member).and_then(|v| v.as_str()).unwrap();
+      let full = format!("{prefix}{id}");
+      assert!(
+        ids.contains(&id) || ids.contains(&full.as_str()),
+        "{member} {id} is not in the report: {ids:?}"
+      );
+    }
+  })
+  .await;
 }
 
 /// A remote media section's streams: its `a=msid` stream ids, none for the
@@ -1300,38 +1346,41 @@ fn datagram(local: SocketAddr, from: SocketAddr, stun: bool) -> Datagram {
 /// many vouched-for addresses there are.
 #[tokio::test]
 async fn route_cache_is_bounded_and_only_for_known_remotes() {
-  let peer = new_peer();
-  let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
-  let local = socket.local_addr().unwrap();
-  // Two host addresses, so the route would be probed.
-  let hosts: Vec<IpAddr> =
-    vec!["127.0.0.1".parse().unwrap(), "127.0.0.2".parse().unwrap()];
-  let mut core = peer.core.borrow_mut();
-  core.add_endpoint_for_test(socket, hosts);
+  run_local(async {
+    let peer = new_peer();
+    let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
+    let local = socket.local_addr().unwrap();
+    // Two host addresses, so the route would be probed.
+    let hosts: Vec<IpAddr> =
+      vec!["127.0.0.1".parse().unwrap(), "127.0.0.2".parse().unwrap()];
+    let mut core = peer.core.borrow_mut();
+    core.add_endpoint_for_test(socket, hosts);
 
-  for i in 0..(MAX_ROUTES as u32 * 4) {
-    let from = SocketAddr::new(
-      IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0000 + i)),
-      40000,
-    );
-    core.handle_datagram_for_test(datagram(local, from, i % 2 == 0));
-  }
-  assert_eq!(core.route_count_for_test(), 0);
+    for i in 0..(MAX_ROUTES as u32 * 4) {
+      let from = SocketAddr::new(
+        IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0000 + i)),
+        40000,
+      );
+      core.handle_datagram_for_test(datagram(local, from, i % 2 == 0));
+    }
+    assert_eq!(core.route_count_for_test(), 0);
 
-  let known: SocketAddr = "127.0.0.1:40001".parse().unwrap();
-  core.mark_allowed(known);
-  core.handle_datagram_for_test(datagram(local, known, true));
-  assert_eq!(core.route_count_for_test(), 1);
+    let known: SocketAddr = "127.0.0.1:40001".parse().unwrap();
+    core.mark_allowed(known);
+    core.handle_datagram_for_test(datagram(local, known, true));
+    assert_eq!(core.route_count_for_test(), 1);
 
-  for i in 0..(MAX_ROUTES as u32 + 100) {
-    let from = SocketAddr::new(
-      IpAddr::from(std::net::Ipv4Addr::from(0x7f01_0000 + i)),
-      40000,
-    );
-    core.mark_allowed(from);
-    core.handle_datagram_for_test(datagram(local, from, true));
-    assert!(core.route_count_for_test() <= MAX_ROUTES);
-  }
+    for i in 0..(MAX_ROUTES as u32 + 100) {
+      let from = SocketAddr::new(
+        IpAddr::from(std::net::Ipv4Addr::from(0x7f01_0000 + i)),
+        40000,
+      );
+      core.mark_allowed(from);
+      core.handle_datagram_for_test(datagram(local, from, true));
+      assert!(core.route_count_for_test() <= MAX_ROUTES);
+    }
+  })
+  .await;
 }
 
 /// A description longer than the engine's 1 MiB limit is refused as an
@@ -1339,59 +1388,62 @@ async fn route_cache_is_bounded_and_only_for_known_remotes() {
 /// engine sees it; the limit itself, a rollback and a bad type are unchanged.
 #[tokio::test]
 async fn oversized_descriptions_are_refused_before_the_engine() {
-  let a = new_peer();
-  a.create_data_channel("x", reliable()).unwrap();
-  let offer = a.create_offer(false).unwrap();
-  let mut big = offer.clone();
-  big.push_str(&"a=x-pad:".repeat(MAX_SDP_BYTES / 8 + 1));
-  assert!(big.len() > MAX_SDP_BYTES);
+  run_local(async {
+    let a = new_peer();
+    a.create_data_channel("x", reliable()).unwrap();
+    let offer = a.create_offer(false).unwrap();
+    let mut big = offer.clone();
+    big.push_str(&"a=x-pad:".repeat(MAX_SDP_BYTES / 8 + 1));
+    assert!(big.len() > MAX_SDP_BYTES);
 
-  for kind in ["offer", "answer", "pranswer"] {
-    let err = a.set_local_description(kind, big.clone()).unwrap_err();
+    for kind in ["offer", "answer", "pranswer"] {
+      let err = a.set_local_description(kind, big.clone()).unwrap_err();
+      assert!(
+        matches!(
+          err,
+          Error {
+            kind: ErrorKind::Operation,
+            ..
+          }
+        ),
+        "{kind}: {err:?}"
+      );
+      let b = new_peer();
+      let err = b.set_remote_description(kind, big.clone()).unwrap_err();
+      assert!(
+        matches!(
+          err,
+          Error {
+            kind: ErrorKind::Operation,
+            ..
+          }
+        ),
+        "{kind}: {err:?}"
+      );
+      assert!(err.to_string().contains("bytes"), "{err}");
+    }
+    // Nothing was applied: the real offer still sets.
+    a.set_local_description("offer", offer).unwrap();
+
+    // A bad type is still a TypeError, whatever the text's size.
+    let err = new_peer().set_remote_description("bogus", big).unwrap_err();
     assert!(
       matches!(
         err,
         Error {
-          kind: ErrorKind::Operation,
+          kind: ErrorKind::Type,
           ..
         }
       ),
-      "{kind}: {err:?}"
+      "{err:?}"
     );
-    let b = new_peer();
-    let err = b.set_remote_description(kind, big.clone()).unwrap_err();
-    assert!(
-      matches!(
-        err,
-        Error {
-          kind: ErrorKind::Operation,
-          ..
-        }
-      ),
-      "{kind}: {err:?}"
-    );
-    assert!(err.to_string().contains("bytes"), "{err}");
-  }
-  // Nothing was applied: the real offer still sets.
-  a.set_local_description("offer", offer).unwrap();
 
-  // A bad type is still a TypeError, whatever the text's size.
-  let err = new_peer().set_remote_description("bogus", big).unwrap_err();
-  assert!(
-    matches!(
-      err,
-      Error {
-        kind: ErrorKind::Type,
-        ..
-      }
-    ),
-    "{err:?}"
-  );
-
-  // Exactly the limit passes the size check (and fails only as an SDP).
-  let exact = "v".repeat(MAX_SDP_BYTES);
-  assert!(crate::peer::check_sdp_size("offer", &exact).is_ok());
-  assert!(crate::peer::check_sdp_size("rollback", &(exact + "v")).is_ok());
+    // Exactly the limit passes the size check (and fails only as an SDP).
+    let exact = "v".repeat(MAX_SDP_BYTES);
+    assert!(crate::peer::check_sdp_size("offer", &exact).is_ok());
+    assert!(crate::peer::check_sdp_size("rollback", &(exact + "v")).is_ok());
+  })
+  .await;
 }
 
 fn rtp_header(seq: u16, ts: u32, marker: bool) -> rtci::rtp::Header {
@@ -1651,6 +1703,7 @@ fn media_frames(events: &[JsEvent], key: u32) -> Vec<bool> {
 // broken, and stop once a key frame repairs it.
 #[tokio::test]
 async fn a_lost_frame_asks_for_a_key_frame_until_one_comes() {
+  run_local(async {
   let (a, b, a_key, b_key, pt) = connect_video().await;
   b.media(|core| core.receiver_read_frames(b_key, true))
     .unwrap();
@@ -1730,6 +1783,8 @@ async fn a_lost_frame_asks_for_a_key_frame_until_one_comes() {
   assert_eq!(plis_sent(&b), after_key, "no PLI once repaired");
   a.close();
   b.close();
+  })
+  .await;
 }
 
 // Measures how long after ICE connects the DTLS handshake completes, on
@@ -1742,6 +1797,7 @@ async fn a_lost_frame_asks_for_a_key_frame_until_one_comes() {
 #[ignore = "a measurement, not a check"]
 #[allow(clippy::print_stdout, reason = "the measurement is the output")]
 async fn dtls_after_ice_connected_delay() {
+  run_local(async {
   let mut delays: Vec<(u128, u128)> = Vec::new();
   for _ in 0..20 {
     let a = new_peer();
@@ -1808,6 +1864,8 @@ async fn dtls_after_ice_connected_delay() {
     answerer[answerer.len() / 2],
     answerer[answerer.len() - 1]
   );
+  })
+  .await;
 }
 
 /// The format tokens of each m= line of `sdp`, in order.
@@ -1931,94 +1989,97 @@ fn offer_with_only(sdp: &str, keep: &[&str]) -> String {
 // it mid-call.
 #[tokio::test]
 async fn answer_to_a_narrow_offer_lists_only_its_formats() {
-  let a = new_peer();
-  let b = new_peer();
-  for kind in ["audio", "video"] {
-    a.media(|core| {
-      core.add_transceiver(crate::media::TransceiverArg {
-        kind: kind.to_string(),
-        track: Some(crate::media::TrackArg {
-          id: format!("{kind}-track"),
-          label: kind.to_string(),
-        }),
-        direction: "sendrecv".to_string(),
-        streams: vec!["stream".to_string()],
-        send_encodings: vec![],
-        codec: None,
-        add_track: true,
+  run_local(async {
+    let a = new_peer();
+    let b = new_peer();
+    for kind in ["audio", "video"] {
+      a.media(|core| {
+        core.add_transceiver(crate::media::TransceiverArg {
+          kind: kind.to_string(),
+          track: Some(crate::media::TrackArg {
+            id: format!("{kind}-track"),
+            label: kind.to_string(),
+          }),
+          direction: "sendrecv".to_string(),
+          streams: vec!["stream".to_string()],
+          send_encodings: vec![],
+          codec: None,
+          add_track: true,
+        })
       })
-    })
-    .unwrap();
-  }
-  let full = a.create_offer(false).unwrap();
-  assert!(
-    full.contains(" VP9/90000"),
-    "the engine offers more than VP8: {full}"
-  );
-  let offer = offer_with_only(&full, &["opus", "VP8"]);
-  let offered = section_formats(&offer);
-  assert_eq!(offered.len(), 2, "{offer}");
-  assert!(offered.iter().all(|f| !f.is_empty()), "{offer}");
-  b.set_remote_description("offer", offer.clone()).unwrap();
-  let answer = b.create_answer().unwrap();
-  let check = |sdp: &str| {
-    let formats = section_formats(sdp);
-    assert_eq!(formats.len(), offered.len(), "{sdp}");
-    for (i, section) in formats.iter().enumerate() {
-      assert!(!section.is_empty(), "{sdp}");
-      for f in section {
-        assert!(offered[i].contains(f), "{f} was not offered: {sdp}");
-      }
-      for attr in ["rtpmap", "fmtp", "rtcp-fb"] {
-        for pt in &section_attribute_formats(sdp, attr)[i] {
-          assert!(
-            pt == "*" || offered[i].contains(pt),
-            "a={attr}:{pt} was not offered: {sdp}"
-          );
+      .unwrap();
+    }
+    let full = a.create_offer(false).unwrap();
+    assert!(
+      full.contains(" VP9/90000"),
+      "the engine offers more than VP8: {full}"
+    );
+    let offer = offer_with_only(&full, &["opus", "VP8"]);
+    let offered = section_formats(&offer);
+    assert_eq!(offered.len(), 2, "{offer}");
+    assert!(offered.iter().all(|f| !f.is_empty()), "{offer}");
+    b.set_remote_description("offer", offer.clone()).unwrap();
+    let answer = b.create_answer().unwrap();
+    let check = |sdp: &str| {
+      let formats = section_formats(sdp);
+      assert_eq!(formats.len(), offered.len(), "{sdp}");
+      for (i, section) in formats.iter().enumerate() {
+        assert!(!section.is_empty(), "{sdp}");
+        for f in section {
+          assert!(offered[i].contains(f), "{f} was not offered: {sdp}");
+        }
+        for attr in ["rtpmap", "fmtp", "rtcp-fb"] {
+          for pt in &section_attribute_formats(sdp, attr)[i] {
+            assert!(
+              pt == "*" || offered[i].contains(pt),
+              "a={attr}:{pt} was not offered: {sdp}"
+            );
+          }
         }
       }
+      for codec in ["VP9/", "H264/", "AV1/", "PCMU/", "PCMA/", "G722/"] {
+        assert!(!sdp.contains(codec), "{codec} in {sdp}");
+      }
+      assert!(sdp.contains(" VP8/90000"), "{sdp}");
+      assert!(sdp.contains(" opus/48000"), "{sdp}");
+    };
+    check(&answer);
+    // The engine compares the answer it is given with the one it made.
+    b.set_local_description("answer", answer.clone()).unwrap();
+    let (kind, local) = b.local_description().unwrap();
+    assert_eq!(kind, "answer");
+    check(&local);
+    assert_eq!(section_formats(&local), section_formats(&answer));
+    let current = b.descriptions().current_local.unwrap().1;
+    check(&current);
+    // The receivers are prepared for the answer's formats.
+    let keys: Vec<u32> = b
+      .media(|core| Ok(core.transceivers()))
+      .unwrap()
+      .into_iter()
+      .map(|t| t.key)
+      .collect();
+    assert_eq!(keys.len(), 2);
+    for (i, key) in keys.into_iter().enumerate() {
+      let params = b.media(|core| core.receiver_parameters(key)).unwrap();
+      let codecs = params["codecs"].as_array().cloned().unwrap_or_default();
+      assert!(!codecs.is_empty(), "{params}");
+      for c in codecs {
+        let pt = c["payloadType"].as_u64().unwrap().to_string();
+        assert!(
+          offered.iter().any(|s| s.contains(&pt)),
+          "receiver {i} lists {pt}, not offered: {params}"
+        );
+      }
     }
-    for codec in ["VP9/", "H264/", "AV1/", "PCMU/", "PCMA/", "G722/"] {
-      assert!(!sdp.contains(codec), "{codec} in {sdp}");
-    }
-    assert!(sdp.contains(" VP8/90000"), "{sdp}");
-    assert!(sdp.contains(" opus/48000"), "{sdp}");
-  };
-  check(&answer);
-  // The engine compares the answer it is given with the one it made.
-  b.set_local_description("answer", answer.clone()).unwrap();
-  let (kind, local) = b.local_description().unwrap();
-  assert_eq!(kind, "answer");
-  check(&local);
-  assert_eq!(section_formats(&local), section_formats(&answer));
-  let current = b.descriptions().current_local.unwrap().1;
-  check(&current);
-  // The receivers are prepared for the answer's formats.
-  let keys: Vec<u32> = b
-    .media(|core| Ok(core.transceivers()))
-    .unwrap()
-    .into_iter()
-    .map(|t| t.key)
-    .collect();
-  assert_eq!(keys.len(), 2);
-  for (i, key) in keys.into_iter().enumerate() {
-    let params = b.media(|core| core.receiver_parameters(key)).unwrap();
-    let codecs = params["codecs"].as_array().cloned().unwrap_or_default();
-    assert!(!codecs.is_empty(), "{params}");
-    for c in codecs {
-      let pt = c["payloadType"].as_u64().unwrap().to_string();
-      assert!(
-        offered.iter().any(|s| s.contains(&pt)),
-        "receiver {i} lists {pt}, not offered: {params}"
-      );
-    }
-  }
-  // Offers are not filtered: the answerer's own offer is the engine's, and
-  // the engine takes it.
-  let reoffer = b.create_offer(false).unwrap();
-  b.set_local_description("offer", reoffer).unwrap();
-  a.close();
-  b.close();
+    // Offers are not filtered: the answerer's own offer is the engine's, and
+    // the engine takes it.
+    let reoffer = b.create_offer(false).unwrap();
+    b.set_local_description("offer", reoffer).unwrap();
+    a.close();
+    b.close();
+  })
+  .await;
 }
 
 // DENEXT.md item 572, as rtci 0.3 negotiates it: the offerer set VP8 alone
@@ -2034,90 +2095,93 @@ async fn answer_to_a_narrow_offer_lists_only_its_formats() {
 // protocol/h265-level-id counts.
 #[tokio::test]
 async fn sender_codecs_are_the_answers_sendable_formats() {
-  let a = new_peer();
-  let b = new_peer();
-  let vp8 = crate::media::capabilities("video", true)
-    .unwrap()
-    .expect("capabilities")
-    .codecs
-    .into_iter()
-    .find(|c| c.mime_type.eq_ignore_ascii_case("video/VP8"))
-    .expect("VP8");
-  let key = a
-    .media(|core| {
-      let key = core.add_transceiver(crate::media::TransceiverArg {
-        kind: "video".to_string(),
-        track: Some(crate::media::TrackArg {
-          id: "video-track".to_string(),
-          label: "video".to_string(),
-        }),
-        direction: "sendonly".to_string(),
-        streams: vec!["stream".to_string()],
-        send_encodings: vec![],
-        codec: None,
-        add_track: true,
-      })?;
-      core.set_codec_preferences(key, vec![vp8])?;
-      Ok(key)
-    })
-    .unwrap();
-  let offer = a.create_offer(false).unwrap();
-  assert!(!offer.contains(" VP9/90000"), "{offer}");
-  a.set_local_description("offer", offer.clone()).unwrap();
-  b.set_remote_description("offer", offer).unwrap();
-  let answer = b.create_answer().unwrap();
-  b.set_local_description("answer", answer.clone()).unwrap();
-  assert!(!answer.contains(" VP9/90000"), "{answer}");
-  // The answer as another stack writes it: VP9 on a payload type of its own.
-  let pt = (96u8..=127)
-    .find(|pt| {
-      !answer.contains(&format!("a=rtpmap:{pt} "))
-        && !answer.contains(&format!("a=fmtp:{pt} "))
-    })
-    .expect("a free payload type");
-  let mut widened = String::new();
-  let mut in_video = false;
-  for line in answer.split_inclusive("\r\n") {
-    let bare = line.trim_end();
-    if bare.starts_with("m=") {
-      in_video = bare.starts_with("m=video");
-      if in_video {
-        widened.push_str(&format!("{bare} {pt}\r\n"));
-        continue;
+  run_local(async {
+    let a = new_peer();
+    let b = new_peer();
+    let vp8 = crate::media::capabilities("video", true)
+      .unwrap()
+      .expect("capabilities")
+      .codecs
+      .into_iter()
+      .find(|c| c.mime_type.eq_ignore_ascii_case("video/VP8"))
+      .expect("VP8");
+    let key = a
+      .media(|core| {
+        let key = core.add_transceiver(crate::media::TransceiverArg {
+          kind: "video".to_string(),
+          track: Some(crate::media::TrackArg {
+            id: "video-track".to_string(),
+            label: "video".to_string(),
+          }),
+          direction: "sendonly".to_string(),
+          streams: vec!["stream".to_string()],
+          send_encodings: vec![],
+          codec: None,
+          add_track: true,
+        })?;
+        core.set_codec_preferences(key, vec![vp8])?;
+        Ok(key)
+      })
+      .unwrap();
+    let offer = a.create_offer(false).unwrap();
+    assert!(!offer.contains(" VP9/90000"), "{offer}");
+    a.set_local_description("offer", offer.clone()).unwrap();
+    b.set_remote_description("offer", offer).unwrap();
+    let answer = b.create_answer().unwrap();
+    b.set_local_description("answer", answer.clone()).unwrap();
+    assert!(!answer.contains(" VP9/90000"), "{answer}");
+    // The answer as another stack writes it: VP9 on a payload type of its own.
+    let pt = (96u8..=127)
+      .find(|pt| {
+        !answer.contains(&format!("a=rtpmap:{pt} "))
+          && !answer.contains(&format!("a=fmtp:{pt} "))
+      })
+      .expect("a free payload type");
+    let mut widened = String::new();
+    let mut in_video = false;
+    for line in answer.split_inclusive("\r\n") {
+      let bare = line.trim_end();
+      if bare.starts_with("m=") {
+        in_video = bare.starts_with("m=video");
+        if in_video {
+          widened.push_str(&format!("{bare} {pt}\r\n"));
+          continue;
+        }
+      }
+      widened.push_str(line);
+      if in_video && bare.starts_with("a=mid:") {
+        widened.push_str(&format!(
+          "a=rtpmap:{pt} VP9/90000\r\na=fmtp:{pt} profile-id=0\r\n"
+        ));
       }
     }
-    widened.push_str(line);
-    if in_video && bare.starts_with("a=mid:") {
-      widened.push_str(&format!(
-        "a=rtpmap:{pt} VP9/90000\r\na=fmtp:{pt} profile-id=0\r\n"
-      ));
+    assert!(
+      widened.contains(&format!("a=rtpmap:{pt} VP9/90000")),
+      "{widened}"
+    );
+    a.set_remote_description("answer", widened.clone()).unwrap();
+    let answered = section_formats(&widened)[0].clone();
+    let params = a.media(|core| core.sender_parameters(key)).unwrap();
+    let codecs = params["codecs"].as_array().cloned().unwrap_or_default();
+    let position = |mime: &str| {
+      codecs.iter().position(|c| {
+        c["mimeType"]
+          .as_str()
+          .is_some_and(|m| m.eq_ignore_ascii_case(mime))
+      })
+    };
+    let vp8_at = position("video/VP8").expect("VP8 is a send codec");
+    let vp9_at = position("video/VP9").expect("the answer's VP9 is one too");
+    assert!(vp8_at < vp9_at, "in the answer's order: {params}");
+    assert_eq!(codecs[vp9_at]["payloadType"], u64::from(pt), "{params}");
+    for c in &codecs {
+      let codec_pt = c["payloadType"].as_u64().unwrap().to_string();
+      assert!(answered.contains(&codec_pt), "{codec_pt}: {params}");
     }
-  }
-  assert!(
-    widened.contains(&format!("a=rtpmap:{pt} VP9/90000")),
-    "{widened}"
-  );
-  a.set_remote_description("answer", widened.clone()).unwrap();
-  let answered = section_formats(&widened)[0].clone();
-  let params = a.media(|core| core.sender_parameters(key)).unwrap();
-  let codecs = params["codecs"].as_array().cloned().unwrap_or_default();
-  let position = |mime: &str| {
-    codecs.iter().position(|c| {
-      c["mimeType"]
-        .as_str()
-        .is_some_and(|m| m.eq_ignore_ascii_case(mime))
-    })
-  };
-  let vp8_at = position("video/VP8").expect("VP8 is a send codec");
-  let vp9_at = position("video/VP9").expect("the answer's VP9 is one too");
-  assert!(vp8_at < vp9_at, "in the answer's order: {params}");
-  assert_eq!(codecs[vp9_at]["payloadType"], u64::from(pt), "{params}");
-  for c in &codecs {
-    let codec_pt = c["payloadType"].as_u64().unwrap().to_string();
-    assert!(answered.contains(&codec_pt), "{codec_pt}: {params}");
-  }
-  a.close();
-  b.close();
+    a.close();
+    b.close();
+  })
+  .await;
 }
 
 /// A capability of `kind` by its mime type (any case).
@@ -2243,65 +2307,68 @@ fn received_rtp(
 // not negotiated, so it can't catch a mismatch itself).
 #[tokio::test]
 async fn sender_encodes_the_codec_the_answer_leads_with() {
-  let (a, b, a_key, b_key) = connect_answered_with_h264(None).await;
-  let params = a.media(|core| core.sender_parameters(a_key)).unwrap();
-  assert_eq!(params["codecs"][0]["mimeType"], "video/H264", "{params}");
-  assert_eq!(params["codecs"][0]["payloadType"], 63, "{params}");
-  b.media(|core| {
-    core.media.reading.insert(b_key);
-    Ok(())
-  })
-  .unwrap();
-  let mut eb = Vec::new();
-  for _ in 0..100 {
-    a.media(|core| core.write_fake(a_key, false)).unwrap();
-    events_for(&b, &mut eb, Duration::from_millis(30)).await;
-    if received_rtp(&eb, b_key).len() >= 10 {
-      break;
+  run_local(async {
+    let (a, b, a_key, b_key) = connect_answered_with_h264(None).await;
+    let params = a.media(|core| core.sender_parameters(a_key)).unwrap();
+    assert_eq!(params["codecs"][0]["mimeType"], "video/H264", "{params}");
+    assert_eq!(params["codecs"][0]["payloadType"], 63, "{params}");
+    b.media(|core| {
+      core.media.reading.insert(b_key);
+      Ok(())
+    })
+    .unwrap();
+    let mut eb = Vec::new();
+    for _ in 0..100 {
+      a.media(|core| core.write_fake(a_key, false)).unwrap();
+      events_for(&b, &mut eb, Duration::from_millis(30)).await;
+      if received_rtp(&eb, b_key).len() >= 10 {
+        break;
+      }
     }
-  }
-  let packets = received_rtp(&eb, b_key);
-  assert!(packets.len() >= 10, "{} packets arrived", packets.len());
-  for p in &packets {
-    assert_eq!(p.header.payload_type, 63, "{:?}", p.header);
-    // RFC 6184 section 5.3: F bit clear, a NAL unit type that is a single
-    // NAL unit (1-23), a STAP-A (24) or an FU-A (28). A VP8 payload
-    // descriptor (0x10, 0x90, 0x00 first) is none of these.
-    let first = p.payload.first().copied().unwrap_or(0x80);
-    let nal_type = first & 0x1f;
-    assert_eq!(first & 0x80, 0, "{:02x?}", &p.payload[..]);
+    let packets = received_rtp(&eb, b_key);
+    assert!(packets.len() >= 10, "{} packets arrived", packets.len());
+    for p in &packets {
+      assert_eq!(p.header.payload_type, 63, "{:?}", p.header);
+      // RFC 6184 section 5.3: F bit clear, a NAL unit type that is a single
+      // NAL unit (1-23), a STAP-A (24) or an FU-A (28). A VP8 payload
+      // descriptor (0x10, 0x90, 0x00 first) is none of these.
+      let first = p.payload.first().copied().unwrap_or(0x80);
+      let nal_type = first & 0x1f;
+      assert_eq!(first & 0x80, 0, "{:02x?}", &p.payload[..]);
+      assert!(
+        (1..=23).contains(&nal_type) || nal_type == 24 || nal_type == 28,
+        "NAL type {nal_type}: {:02x?}",
+        &p.payload[..p.payload.len().min(8)]
+      );
+    }
+    // What a frame's metadata names is the same format.
+    let info = a
+      .media(|core| core.reserve_frame(a_key, 1000.0 / 30.0))
+      .unwrap()
+      .expect("negotiated");
+    assert_eq!(info.payload_type, 63);
+    assert!(info.mime_type.eq_ignore_ascii_case("video/H264"));
+    // The receiver's inbound stream names H.264 as its codec.
+    let stats = b.stats(None).unwrap();
+    let inbound = stats
+      .iter()
+      .find(|s| s["type"] == "inbound-rtp" && s["kind"] == "video")
+      .expect("an inbound-rtp stream");
+    let codec_id = inbound["codecId"].as_str().expect("inbound codecId");
+    let codec = stats
+      .iter()
+      .find(|s| s["id"] == codec_id)
+      .expect("the inbound codec object");
     assert!(
-      (1..=23).contains(&nal_type) || nal_type == 24 || nal_type == 28,
-      "NAL type {nal_type}: {:02x?}",
-      &p.payload[..p.payload.len().min(8)]
+      codec["mimeType"]
+        .as_str()
+        .is_some_and(|m| m.eq_ignore_ascii_case("video/H264")),
+      "{codec}"
     );
-  }
-  // What a frame's metadata names is the same format.
-  let info = a
-    .media(|core| core.reserve_frame(a_key, 1000.0 / 30.0))
-    .unwrap()
-    .expect("negotiated");
-  assert_eq!(info.payload_type, 63);
-  assert!(info.mime_type.eq_ignore_ascii_case("video/H264"));
-  // The receiver's inbound stream names H.264 as its codec.
-  let stats = b.stats(None).unwrap();
-  let inbound = stats
-    .iter()
-    .find(|s| s["type"] == "inbound-rtp" && s["kind"] == "video")
-    .expect("an inbound-rtp stream");
-  let codec_id = inbound["codecId"].as_str().expect("inbound codecId");
-  let codec = stats
-    .iter()
-    .find(|s| s["id"] == codec_id)
-    .expect("the inbound codec object");
-  assert!(
-    codec["mimeType"]
-      .as_str()
-      .is_some_and(|m| m.eq_ignore_ascii_case("video/H264")),
-    "{codec}"
-  );
-  a.close();
-  b.close();
+    a.close();
+    b.close();
+  })
+  .await;
 }
 
 // An EncodedMediaTrack's frames are in its codec. Given an answer that
@@ -2311,40 +2378,43 @@ async fn sender_encodes_the_codec_the_answer_leads_with() {
 // answer, webrtc-pc 4.4.1.6, and would send the first negotiated format).
 #[tokio::test]
 async fn encoded_track_sends_nothing_in_a_codec_the_answer_did_not_take() {
-  let vp8 = capability("video", "video/VP8");
-  let (a, b, a_key, b_key) = connect_answered_with_h264(Some(vp8)).await;
-  b.media(|core| {
-    core.media.reading.insert(b_key);
-    Ok(())
+  run_local(async {
+    let vp8 = capability("video", "video/VP8");
+    let (a, b, a_key, b_key) = connect_answered_with_h264(Some(vp8)).await;
+    b.media(|core| {
+      core.media.reading.insert(b_key);
+      Ok(())
+    })
+    .unwrap();
+    // A VP8 key frame (payload descriptor, then the tag and start code).
+    let frame: &[u8] = &[0x10, 0x50, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x80, 0x02];
+    let packet = rtci::rtp::packet::Packet {
+      header: rtci::rtp::Header {
+        version: 2,
+        marker: true,
+        payload_type: 99,
+        sequence_number: 1,
+        timestamp: 3000,
+        ..Default::default()
+      },
+      payload: bytes::Bytes::copy_from_slice(frame),
+    };
+    let packet = rtci::shared::marshal::Marshal::marshal(&packet).unwrap();
+    let mut eb = Vec::new();
+    for _ in 0..10 {
+      let sent = a
+        .media(|core| core.write_frame(a_key, frame, 1000.0 / 30.0))
+        .unwrap();
+      assert!(!sent, "writeFrame sent VP8 on an H.264 sender");
+      let sent = a.media(|core| core.write_rtp(a_key, &packet)).unwrap();
+      assert!(!sent, "writeRtp sent VP8 on an H.264 sender");
+      events_for(&b, &mut eb, Duration::from_millis(30)).await;
+    }
+    assert_eq!(received_rtp(&eb, b_key).len(), 0);
+    a.close();
+    b.close();
   })
-  .unwrap();
-  // A VP8 key frame (payload descriptor, then the tag and start code).
-  let frame: &[u8] = &[0x10, 0x50, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x80, 0x02];
-  let packet = rtci::rtp::packet::Packet {
-    header: rtci::rtp::Header {
-      version: 2,
-      marker: true,
-      payload_type: 99,
-      sequence_number: 1,
-      timestamp: 3000,
-      ..Default::default()
-    },
-    payload: bytes::Bytes::copy_from_slice(frame),
-  };
-  let packet = rtci::shared::marshal::Marshal::marshal(&packet).unwrap();
-  let mut eb = Vec::new();
-  for _ in 0..10 {
-    let sent = a
-      .media(|core| core.write_frame(a_key, frame, 1000.0 / 30.0))
-      .unwrap();
-    assert!(!sent, "writeFrame sent VP8 on an H.264 sender");
-    let sent = a.media(|core| core.write_rtp(a_key, &packet)).unwrap();
-    assert!(!sent, "writeRtp sent VP8 on an H.264 sender");
-    events_for(&b, &mut eb, Duration::from_millis(30)).await;
-  }
-  assert_eq!(received_rtp(&eb, b_key).len(), 0);
-  a.close();
-  b.close();
+  .await;
 }
 
 #[test]
@@ -2603,6 +2673,7 @@ fn attribute_names_are_tokens() {
 // included).
 #[tokio::test]
 async fn remote_offer_with_unknown_lines_and_repeated_rids_applies() {
+  run_local(async {
   let a = new_peer();
   a.media(|core| {
     core.add_transceiver(crate::media::TransceiverArg {
@@ -2654,6 +2725,8 @@ async fn remote_offer_with_unknown_lines_and_repeated_rids_applies() {
   assert!(answer.contains("a=simulcast:send foo;bar\r\n"), "{answer}");
   assert_eq!(answer.matches("a=rid:foo send").count(), 1, "{answer}");
   c.close();
+  })
+  .await;
 }
 
 // RFC 8285 section 5: an extension is named by an absolute URI; a remote
@@ -2682,59 +2755,62 @@ fn extmap_lines_name_absolute_uris() {
 // data channel still carries messages afterwards.
 #[tokio::test]
 async fn a_send_refused_for_its_size_lowers_the_path_limit() {
-  use rtci::shared::TransportContext;
-  use rtci::shared::TransportProtocol;
+  run_local(async {
+    use rtci::shared::TransportContext;
+    use rtci::shared::TransportProtocol;
 
-  let (a, b, id, mut ea, mut eb) = connect(reliable()).await;
-  let rid = eb
-    .iter()
-    .find_map(|e| match e {
-      JsEvent::DataChannelOpen { channel, .. } => Some(*channel),
-      _ => None,
-    })
-    .unwrap();
-  let (local, remote) = a.selected_for_tests().expect("a selected pair");
-  let srtp_like = [0x80u8; 1300];
-  {
-    let mut core = a.core.borrow_mut();
-    // Off the media path: the engine ignores it.
-    let elsewhere: SocketAddr = "127.0.0.1:9".parse().unwrap();
-    core.datagram_too_big_for_test(
-      TransportContext {
-        local_addr: local,
-        peer_addr: elsewhere,
-        ecn: None,
-        transport_protocol: TransportProtocol::UDP,
-      },
-      &srtp_like,
-    );
-    core.collect_events(std::time::Instant::now());
-    assert_eq!(core.media.path_datagram_limit, None);
-    core.datagram_too_big_for_test(
-      TransportContext {
-        local_addr: local,
-        peer_addr: remote,
-        ecn: None,
-        transport_protocol: TransportProtocol::UDP,
-      },
-      &srtp_like,
-    );
-    core.collect_events(std::time::Instant::now());
-    let expected = if remote.is_ipv6() {
-      1280 - 48
-    } else {
-      576 - 28
-    };
-    assert_eq!(core.media.path_datagram_limit, Some(expected));
-  }
-  a.send(id, true, "after the report".as_bytes()).unwrap();
-  b.send(rid, true, "and back".as_bytes()).unwrap();
-  let got_b = wait_messages(&b, &mut eb, 1).await;
-  assert_eq!(got_b[0], (true, b"after the report".to_vec()));
-  let got_a = wait_messages(&a, &mut ea, 1).await;
-  assert_eq!(got_a[0], (true, b"and back".to_vec()));
-  a.close();
-  b.close();
+    let (a, b, id, mut ea, mut eb) = connect(reliable()).await;
+    let rid = eb
+      .iter()
+      .find_map(|e| match e {
+        JsEvent::DataChannelOpen { channel, .. } => Some(*channel),
+        _ => None,
+      })
+      .unwrap();
+    let (local, remote) = a.selected_for_tests().expect("a selected pair");
+    let srtp_like = [0x80u8; 1300];
+    {
+      let mut core = a.core.borrow_mut();
+      // Off the media path: the engine ignores it.
+      let elsewhere: SocketAddr = "127.0.0.1:9".parse().unwrap();
+      core.datagram_too_big_for_test(
+        TransportContext {
+          local_addr: local,
+          peer_addr: elsewhere,
+          ecn: None,
+          transport_protocol: TransportProtocol::UDP,
+        },
+        &srtp_like,
+      );
+      core.collect_events(std::time::Instant::now());
+      assert_eq!(core.media.path_datagram_limit, None);
+      core.datagram_too_big_for_test(
+        TransportContext {
+          local_addr: local,
+          peer_addr: remote,
+          ecn: None,
+          transport_protocol: TransportProtocol::UDP,
+        },
+        &srtp_like,
+      );
+      core.collect_events(std::time::Instant::now());
+      let expected = if remote.is_ipv6() {
+        1280 - 48
+      } else {
+        576 - 28
+      };
+      assert_eq!(core.media.path_datagram_limit, Some(expected));
+    }
+    a.send(id, true, "after the report".as_bytes()).unwrap();
+    b.send(rid, true, "and back".as_bytes()).unwrap();
+    let got_b = wait_messages(&b, &mut eb, 1).await;
+    assert_eq!(got_b[0], (true, b"after the report".to_vec()));
+    let got_a = wait_messages(&a, &mut ea, 1).await;
+    assert_eq!(got_a[0], (true, b"and back".to_vec()));
+    a.close();
+    b.close();
+  })
+  .await;
 }
 
 /// `setConfiguration({ iceTransportPolicy: "relay" })` on a connected peer,
@@ -2749,6 +2825,7 @@ async fn a_send_refused_for_its_size_lowers_the_path_limit() {
 /// checks: `b` stayed connected and the data still flowed.
 #[tokio::test]
 async fn a_restart_into_the_relay_policy_leaves_the_host_pair() {
+  run_local(async {
   let (a, b, id, _ea, eb) = connect(reliable()).await;
   let rid = eb
     .iter()
@@ -2788,4 +2865,390 @@ async fn a_restart_into_the_relay_policy_leaves_the_host_pair() {
   assert!(messages(&lb).is_empty(), "b got {:?}", messages(&lb));
   a.close();
   b.close();
+  })
+  .await;
+}
+
+/// Runs an async test body inside a [`tokio::task::LocalSet`] so
+/// `!Send` tasks work identically with and without `deno-runtime`.
+async fn run_local<F: std::future::Future>(f: F) -> F::Output {
+  tokio::task::LocalSet::new().run_until(f).await
+}
+
+fn test_ecdsa_certificate() -> rtci::peer_connection::certificate::RTCCertificate
+{
+  let expires_ms = std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .unwrap()
+    .as_millis() as f64
+    + 24.0 * 3600.0 * 1000.0;
+  crate::generate_certificate(
+    &crate::KeygenArg {
+      name: "ECDSA".to_string(),
+      named_curve: Some("P-256".to_string()),
+      modulus_length: None,
+      public_exponent: None,
+      hash: None,
+    },
+    expires_ms,
+  )
+  .unwrap()
+}
+
+fn sdp_ice_ufrag(sdp: &str) -> Option<String> {
+  sdp.lines().find_map(|line| {
+    line
+      .trim_end_matches('\r')
+      .strip_prefix("a=ice-ufrag:")
+      .map(str::to_owned)
+  })
+}
+
+#[tokio::test]
+async fn set_configuration_updates_servers_policy_and_pool_before_local_description()
+ {
+  run_local(async {
+    use rtci::peer_connection::configuration::RTCBundlePolicy;
+    use rtci::peer_connection::configuration::RTCIceTransportPolicy;
+
+    let peer = new_peer();
+    let stun =
+      IceServerSpec::parse("stun:stun.example.org:3478", None, None).unwrap();
+    let turn = IceServerSpec::parse(
+      "turn:turn.example.org:3478?transport=udp",
+      Some("user"),
+      Some("secret"),
+    )
+    .unwrap();
+    peer
+      .set_configuration(crate::PeerConfiguration {
+        ice_servers: vec![stun, turn],
+        relay_only: true,
+        bundle_policy: RTCBundlePolicy::Balanced,
+        certificates: None,
+        ice_candidate_pool_size: 3,
+        tls: None,
+      })
+      .unwrap();
+
+    let cfg = peer.configuration();
+    assert_eq!(cfg.ice_servers().len(), 2);
+    assert_eq!(
+      cfg.ice_servers()[0].urls,
+      vec!["stun:stun.example.org:3478"]
+    );
+    assert_eq!(
+      cfg.ice_servers()[1].urls,
+      vec!["turn:turn.example.org:3478?transport=udp"]
+    );
+    assert_eq!(cfg.ice_transport_policy(), RTCIceTransportPolicy::Relay);
+    assert_eq!(cfg.ice_candidate_pool_size(), 3);
+
+    {
+      let core = peer.core.borrow();
+      assert_eq!(core.options.ice_servers.len(), 2);
+      assert!(core.options.relay_only);
+      assert_eq!(core.options.ice_candidate_pool_size, 3);
+    }
+
+    // Switching back to All and clearing servers works cleanly too.
+    peer
+      .set_configuration(crate::PeerConfiguration {
+        ice_servers: Vec::new(),
+        relay_only: false,
+        bundle_policy: RTCBundlePolicy::Balanced,
+        certificates: None,
+        ice_candidate_pool_size: 1,
+        tls: None,
+      })
+      .unwrap();
+    let cfg = peer.configuration();
+    assert!(cfg.ice_servers().is_empty());
+    assert_eq!(cfg.ice_transport_policy(), RTCIceTransportPolicy::All);
+    assert_eq!(cfg.ice_candidate_pool_size(), 1);
+    peer.close();
+  })
+  .await;
+}
+
+#[tokio::test]
+async fn set_configuration_rejects_immutable_fields_and_closed_peer() {
+  run_local(async {
+    use rtci::peer_connection::configuration::RTCBundlePolicy;
+
+    let cert1 = test_ecdsa_certificate();
+    let cert2 = test_ecdsa_certificate();
+    let peer = test_peer(
+      PeerOptions {
+        certificates: vec![cert1.clone()],
+        bundle_policy: RTCBundlePolicy::Balanced,
+        ice_candidate_pool_size: 2,
+        ..Default::default()
+      },
+      Rc::new(LoopbackGuard { refuse: None }),
+    )
+    .unwrap();
+
+    // Changing bundle_policy is an InvalidModificationError and leaves prior
+    // configuration intact.
+    let err = peer
+      .set_configuration(crate::PeerConfiguration {
+        relay_only: true,
+        bundle_policy: RTCBundlePolicy::MaxBundle,
+        ice_candidate_pool_size: 2,
+        ..Default::default()
+      })
+      .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidModification);
+    assert!(!peer.core.borrow().options.relay_only);
+
+    // Changing certificates is an InvalidModificationError.
+    let err = peer
+      .set_configuration(crate::PeerConfiguration {
+        bundle_policy: RTCBundlePolicy::Balanced,
+        certificates: Some(vec![cert2]),
+        ice_candidate_pool_size: 2,
+        ..Default::default()
+      })
+      .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidModification);
+
+    // Dropping certificates is also an InvalidModificationError.
+    let err = peer
+      .set_configuration(crate::PeerConfiguration {
+        bundle_policy: RTCBundlePolicy::Balanced,
+        certificates: Some(Vec::new()),
+        ice_candidate_pool_size: 2,
+        ..Default::default()
+      })
+      .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidModification);
+
+    // Passing the same certificate (or None to preserve) succeeds.
+    peer
+      .set_configuration(crate::PeerConfiguration {
+        bundle_policy: RTCBundlePolicy::Balanced,
+        certificates: Some(vec![cert1]),
+        ice_candidate_pool_size: 4,
+        ..Default::default()
+      })
+      .unwrap();
+    assert_eq!(peer.configuration().ice_candidate_pool_size(), 4);
+
+    // Once a local description is set, changing ice_candidate_pool_size fails
+    // with InvalidModificationError.
+    let _ = peer.create_data_channel("dc", reliable()).unwrap();
+    let offer = peer.create_offer(false).unwrap();
+    peer.set_local_description("offer", offer).unwrap();
+    let err = peer
+      .set_configuration(crate::PeerConfiguration {
+        bundle_policy: RTCBundlePolicy::Balanced,
+        ice_candidate_pool_size: 0,
+        ..Default::default()
+      })
+      .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidModification);
+    assert_eq!(peer.configuration().ice_candidate_pool_size(), 4);
+
+    // Closing the peer causes set_configuration to return InvalidStateError.
+    peer.close();
+    let err = peer
+      .set_configuration(crate::PeerConfiguration {
+        bundle_policy: RTCBundlePolicy::Balanced,
+        ice_candidate_pool_size: 4,
+        ..Default::default()
+      })
+      .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidState);
+  })
+  .await;
+}
+
+#[tokio::test]
+async fn set_configuration_after_local_description_triggers_ice_restart() {
+  run_local(async {
+    use rtci::peer_connection::configuration::RTCBundlePolicy;
+
+    let peer = new_peer();
+    let _ = peer.create_data_channel("dc", reliable()).unwrap();
+    let offer1 = peer.create_offer(false).unwrap();
+    let ufrag1 = sdp_ice_ufrag(&offer1).expect("first offer has ice-ufrag");
+    peer.set_local_description("offer", offer1).unwrap();
+
+    // Changing ice_transport_policy after gathering started sets
+    // needs_ice_restart per RFC 9429 §4.1.18, so the next create_offer(false)
+    // rotates ICE credentials automatically.
+    peer
+      .set_configuration(crate::PeerConfiguration {
+        ice_servers: Vec::new(),
+        relay_only: true,
+        bundle_policy: RTCBundlePolicy::Balanced,
+        certificates: None,
+        ice_candidate_pool_size: 0,
+        tls: None,
+      })
+      .unwrap();
+
+    let offer2 = peer.create_offer(false).unwrap();
+    let ufrag2 = sdp_ice_ufrag(&offer2).expect("second offer has ice-ufrag");
+    assert_ne!(
+      ufrag1, ufrag2,
+      "changing ice_transport_policy after local description must rotate ice-ufrag"
+    );
+    peer.close();
+  })
+  .await;
+}
+
+#[tokio::test]
+async fn peer_options_behaviour_profile_mdns_mode_pool_size_and_media_stack() {
+  run_local(async {
+    use rtci::peer_connection::configuration::BehaviourProfile;
+    use rtci::peer_connection::configuration::RTCBundlePolicy;
+    use rtci::peer_connection::configuration::media_engine::MediaEngine;
+    use rtci::rtp_transceiver::rtp_sender::RTCRtpCodec;
+    use rtci::rtp_transceiver::rtp_sender::RTCRtpCodecParameters;
+    use rtci::rtp_transceiver::rtp_sender::RtpCodecKind;
+
+    use crate::MdnsMode;
+    use crate::media_types::TransceiverArg;
+    use crate::media_types::media_stack_with_engine;
+
+    let opus_only_peer = test_peer(
+      PeerOptions {
+        bundle_policy: RTCBundlePolicy::MaxBundle,
+        behaviour_profile: Some(BehaviourProfile::Chrome),
+        mdns_mode: Some(MdnsMode::Off),
+        ice_candidate_pool_size: 4,
+        media_stack: Some(Box::new(|| {
+          let mut me = MediaEngine::for_profile(BehaviourProfile::Chrome);
+          me.register_codec(
+            RTCRtpCodecParameters {
+              rtp_codec: RTCRtpCodec {
+                mime_type: "audio/opus".to_owned(),
+                clock_rate: 48000,
+                channels: 2,
+                sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+                rtcp_feedback: vec![],
+              },
+              payload_type: 111,
+            },
+            RtpCodecKind::Audio,
+          )
+          .map_err(|e| Error::new(ErrorKind::Operation, e.to_string()))?;
+          media_stack_with_engine(me)
+        })),
+        ..Default::default()
+      },
+      Rc::new(LoopbackGuard { refuse: None }),
+    )
+    .unwrap();
+
+    assert_eq!(opus_only_peer.core.borrow().mdns_mode, MdnsMode::Off);
+    assert_eq!(opus_only_peer.configuration().ice_candidate_pool_size(), 4);
+
+    let _ = opus_only_peer
+      .add_transceiver(TransceiverArg {
+        kind: "audio".to_string(),
+        track: None,
+        direction: "sendrecv".to_string(),
+        streams: Vec::new(),
+        send_encodings: Vec::new(),
+        codec: None,
+        add_track: false,
+      })
+      .unwrap();
+    let _ = opus_only_peer
+      .create_data_channel("dc", reliable())
+      .unwrap();
+    let chrome_offer = opus_only_peer.create_offer(false).unwrap();
+    assert!(
+      chrome_offer.contains("opus/48000"),
+      "custom media_stack must advertise opus: {chrome_offer}"
+    );
+    assert!(
+      !chrome_offer.contains("PCMU") && !chrome_offer.contains("G722"),
+      "custom media_stack must exclude unregistered codecs: {chrome_offer}"
+    );
+    opus_only_peer.close();
+
+    // Verify BehaviourProfile::Rfc takes effect (bundle-only second section
+    // omits a=rtcp-mux per RFC 9143, unlike BehaviourProfile::Chrome).
+    let rfc_peer = test_peer(
+      PeerOptions {
+        bundle_policy: RTCBundlePolicy::MaxBundle,
+        behaviour_profile: Some(BehaviourProfile::Rfc),
+        mdns_mode: Some(MdnsMode::Off),
+        ..Default::default()
+      },
+      Rc::new(LoopbackGuard { refuse: None }),
+    )
+    .unwrap();
+    for _ in 0..2 {
+      let _ = rfc_peer
+        .add_transceiver(TransceiverArg {
+          kind: "audio".to_string(),
+          track: None,
+          direction: "sendrecv".to_string(),
+          streams: Vec::new(),
+          send_encodings: Vec::new(),
+          codec: None,
+          add_track: false,
+        })
+        .unwrap();
+    }
+    let rfc_offer = rfc_peer.create_offer(false).unwrap();
+    let sections: Vec<&str> = rfc_offer.split("\nm=").collect();
+    assert!(sections.len() >= 3, "expected two m= sections: {rfc_offer}");
+    assert!(
+      sections[2].contains("a=bundle-only")
+        && !sections[2].contains("a=rtcp-mux"),
+      "Rfc bundle-only section should omit a=rtcp-mux: {}",
+      sections[2]
+    );
+    rfc_peer.close();
+  })
+  .await;
+}
+
+#[test]
+fn generate_certificate_ecdsa_and_rsa_backend_behavior() {
+  let cert = test_ecdsa_certificate();
+  let fps = crate::certificate_fingerprints(&cert).unwrap();
+  assert!(fps.iter().any(|f| f.algorithm == "sha-256"));
+  let pem = crate::certificate_to_pem(&cert).unwrap();
+  let roundtrip = crate::certificate_from_pem(&pem).unwrap();
+  let roundtrip_fps = crate::certificate_fingerprints(&roundtrip).unwrap();
+  fn to_pairs(list: &[crate::FingerprintInfo]) -> Vec<(&str, &str)> {
+    list
+      .iter()
+      .map(|f| (f.algorithm.as_str(), f.value.as_str()))
+      .collect()
+  }
+  assert_eq!(to_pairs(&roundtrip_fps), to_pairs(&fps));
+
+  let expires_ms = std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .unwrap()
+    .as_millis() as f64
+    + 24.0 * 3600.0 * 1000.0;
+  let rsa_result = crate::generate_certificate(
+    &crate::KeygenArg {
+      name: "RSASSA-PKCS1-v1_5".to_string(),
+      named_curve: None,
+      modulus_length: Some(2048),
+      public_exponent: Some(vec![1, 0, 1]),
+      hash: Some("SHA-256".to_string()),
+    },
+    expires_ms,
+  );
+  if cfg!(feature = "crypto-aws-lc-rs") {
+    let rsa_cert = rsa_result.expect("RSA keygen works under crypto-aws-lc-rs");
+    let rsa_pem = crate::certificate_to_pem(&rsa_cert).unwrap();
+    assert!(crate::certificate_from_pem(&rsa_pem).is_ok());
+  } else {
+    let err =
+      rsa_result.expect_err("RSA keygen is NotSupported without aws-lc-rs");
+    assert_eq!(err.kind(), ErrorKind::NotSupported);
+  }
 }

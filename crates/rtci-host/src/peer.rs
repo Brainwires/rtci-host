@@ -76,13 +76,19 @@ use rtci::ice::tcp_type::TcpType;
 use rtci::ice::url::ProtoType;
 use rtci::ice::url::SchemeType;
 use rtci::ice::url::Url as IceUrl;
+use rtci::interceptor::Registry;
 use rtci::mdns::MDNS_DEST_ADDR;
 use rtci::mdns::MDNS_PORT;
 use rtci::peer_connection::RTCPeerConnection;
 use rtci::peer_connection::RTCPeerConnectionBuilder;
 use rtci::peer_connection::certificate::RTCCertificate;
+use rtci::peer_connection::configuration::BehaviourProfile;
 use rtci::peer_connection::configuration::RTCBundlePolicy;
+use rtci::peer_connection::configuration::RTCConfiguration;
 use rtci::peer_connection::configuration::RTCConfigurationBuilder;
+use rtci::peer_connection::configuration::RTCIceServer;
+use rtci::peer_connection::configuration::RTCIceTransportPolicy;
+use rtci::peer_connection::configuration::media_engine::MediaEngine;
 use rtci::peer_connection::configuration::setting_engine::SctpMaxMessageSize;
 use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtci::peer_connection::event::RTCDataChannelEvent;
@@ -90,6 +96,7 @@ use rtci::peer_connection::event::RTCPeerConnectionEvent;
 use rtci::peer_connection::event::RTCTrackEvent;
 use rtci::peer_connection::message::RTCMessage;
 use rtci::peer_connection::sdp::RTCSessionDescription;
+use rtci::peer_connection::srflx::ReflexiveGathering;
 use rtci::peer_connection::transport::CandidateConfig;
 use rtci::peer_connection::transport::CandidateHostConfig;
 use rtci::peer_connection::transport::CandidateRelayConfig;
@@ -98,6 +105,7 @@ use rtci::peer_connection::transport::RTCIceCandidate;
 use rtci::peer_connection::transport::RTCIceCandidateInit;
 use rtci::peer_connection::transport::RTCIceCandidateType;
 use rtci::peer_connection::transport::RTCSctpTransportState;
+use rtci::peer_connection::turn_streams::RelayGathering;
 use rtci::sansio::Protocol;
 use rtci::shared::EcnCodepoint;
 use rtci::shared::TaggedBytesMut;
@@ -295,6 +303,14 @@ impl IceServerSpec {
       transport,
     })
   }
+
+  pub(crate) fn to_rtc_ice_server(&self) -> RTCIceServer {
+    RTCIceServer {
+      urls: vec![self.url.clone()],
+      username: self.username.clone(),
+      credential: self.credential.clone(),
+    }
+  }
 }
 
 /// The stats fields the engine writes from a `SystemInstant`, as
@@ -358,6 +374,11 @@ pub fn epoch_fields_relative(
   stats
 }
 
+/// Factory producing a custom `(MediaEngine, Registry)` pair for
+/// [`PeerOptions::media_stack`].
+pub type MediaStackFactory =
+  Box<dyn FnOnce() -> Result<(MediaEngine, Registry), Error>>;
+
 /// Options for [`Peer::new`], from `RTCConfiguration`.
 #[derive(Default)]
 pub struct PeerOptions {
@@ -373,6 +394,40 @@ pub struct PeerOptions {
   pub bundle_policy: RTCBundlePolicy,
   /// `RTCConfiguration.denoNetwork` (net.rs).
   pub network: Option<Rc<Network>>,
+  /// Optional `rtci` [`BehaviourProfile`] applied to the setting engine,
+  /// media engine, and default interceptors. When `None`, uses the host's
+  /// legacy browser-compatible defaults.
+  pub behaviour_profile: Option<BehaviourProfile>,
+  /// Optional mDNS mode override (`Off`, `Resolve`, or `Gather`). When `None`,
+  /// falls back to `network`'s `mdns` setting (default [`MdnsMode::Resolve`]).
+  pub mdns_mode: Option<MdnsMode>,
+  /// `RTCConfiguration.iceCandidatePoolSize` (default `0`).
+  pub ice_candidate_pool_size: u8,
+  /// Optional custom `(MediaEngine, Registry)` factory for embedders that
+  /// need an exact codec / header-extension set (for example to stay in
+  /// lockstep with browser `RTCRtpCapabilities`). When `None`, uses the
+  /// host's default media stack.
+  pub media_stack: Option<MediaStackFactory>,
+}
+
+/// Configuration update for [`Peer::set_configuration`], from W3C
+/// `RTCConfiguration` (RFC 9429 §4.1.18).
+#[derive(Default)]
+pub struct PeerConfiguration {
+  pub ice_servers: Vec<IceServerSpec>,
+  /// `iceTransportPolicy: "relay"`: only relay candidates are signalled.
+  pub relay_only: bool,
+  /// `RTCConfiguration.bundlePolicy` (immutable after construction).
+  pub bundle_policy: RTCBundlePolicy,
+  /// `RTCConfiguration.certificates` (immutable after construction). When
+  /// `None`, preserves the certificates the peer was constructed with.
+  pub certificates: Option<Vec<RTCCertificate>>,
+  /// `RTCConfiguration.iceCandidatePoolSize` (immutable once a local
+  /// description has been set).
+  pub ice_candidate_pool_size: u8,
+  /// For `turns:` / `stuns:` servers: updates the runtime's TLS client
+  /// configuration when `Some`.
+  pub tls: Option<Arc<rustls::ClientConfig>>,
 }
 
 /// An event for JavaScript, delivered in batches by [`Peer::next_events`].
@@ -780,7 +835,7 @@ enum GatherPhase {
 /// The engine and the I/O state around it, shared by ops and the driver.
 pub struct Core {
   pub pc: RTCPeerConnection,
-  options: PeerOptions,
+  pub(crate) options: PeerOptions,
   endpoints: Vec<UdpEndpoint>,
   servers: Vec<ServerClient>,
   gathering: GatherPhase,
@@ -867,7 +922,7 @@ pub struct Core {
   selected_tcp: bool,
   /// What this connection does with `.local` candidates (`Off` when mDNS
   /// can't be used here: loopback only, or a permission refused).
-  mdns_mode: MdnsMode,
+  pub(crate) mdns_mode: MdnsMode,
   /// The mDNS socket, once opened.
   mdns_socket: Option<Rc<EcnUdpSocket>>,
   /// Opening the mDNS socket failed (reported once), or the gate refused
@@ -1028,6 +1083,21 @@ enum Keep {
 
 pub(crate) fn rtc_err(e: impl std::fmt::Display) -> Error {
   Error::new(ErrorKind::Operation, e.to_string())
+}
+
+fn config_err(e: RtcError) -> Error {
+  let kind = match e.dom_exception_name() {
+    Some("SyntaxError") => ErrorKind::Syntax,
+    Some("InvalidAccessError") => ErrorKind::InvalidAccess,
+    Some("InvalidStateError") => ErrorKind::InvalidState,
+    Some("InvalidModificationError") => ErrorKind::InvalidModification,
+    Some("TypeError") => ErrorKind::Type,
+    _ => match e {
+      RtcError::ErrModifyingPeerIdentity => ErrorKind::InvalidModification,
+      _ => ErrorKind::Operation,
+    },
+  };
+  Error::new(kind, e.to_string())
 }
 
 /// The largest session description handed to the engine, in bytes (the
@@ -3011,32 +3081,59 @@ impl Core {
 
 impl Peer {
   pub fn new(
-    options: PeerOptions,
+    mut options: PeerOptions,
     guard: Rc<dyn NetGate>,
     io: Rc<dyn NetIo>,
   ) -> Result<Rc<Self>, Error> {
+    let ice_servers: Vec<RTCIceServer> = options
+      .ice_servers
+      .iter()
+      .map(IceServerSpec::to_rtc_ice_server)
+      .collect();
+    let ice_transport_policy = if options.relay_only {
+      RTCIceTransportPolicy::Relay
+    } else {
+      RTCIceTransportPolicy::All
+    };
     let config = RTCConfigurationBuilder::new()
+      .with_ice_servers(ice_servers)
+      .with_ice_transport_policy(ice_transport_policy)
       .with_certificates(options.certificates.clone())
       .with_bundle_policy(options.bundle_policy)
+      .with_ice_candidate_pool_size(options.ice_candidate_pool_size)
       .build();
     let pacer_refusals = Arc::<crate::media::PacerRefusals>::default();
-    let (media_engine, registry) =
-      crate::media::media_stack_counting(pacer_refusals.clone())?;
+    let (media_engine, registry) = match options.media_stack.take() {
+      Some(factory) => factory()?,
+      None => crate::media::media_stack_counting(
+        options.behaviour_profile,
+        pacer_refusals.clone(),
+      )?,
+    };
     // Messages up to 256 KiB, as browsers take (the engine's own default is
     // RFC 8841's 64 KiB); the connection's maxMessageSize is the smaller of
     // this and the peer's.
     let net = options.network.as_ref().map(|n| &n.options);
     // An ICE restart starts a new gathering phase (`regather`), so the
     // previous generation's local candidates go with the old credentials.
-    let mut settings = SettingEngineBuilder::new()
+    // STUN/TURN gathering runs in this host (gated by `NetGate` + `NetIo`),
+    // so the sans-I/O engine leaves reflexive and relay gathering to the
+    // application while still tracking `RTCConfiguration` for
+    // `set_configuration` and `ice_transport_policy`.
+    let mut settings = SettingEngineBuilder::new();
+    if let Some(profile) = options.behaviour_profile {
+      settings = settings.with_behaviour_profile(profile);
+    }
+    settings = settings
       .ice(|ice| {
         ice
           .with_discard_local_candidates_during_ice_restart(true)
-          // An app that never relays the peer's end-of-candidates (the common
-          // `if (e.candidate) pc.addIceCandidate(e.candidate)`) still reaches
-          // `failed` once the RFC 8863 PAC timer runs out, as Chrome, Safari and
-          // Firefox do, instead of staying `disconnected` for ever.
-          .with_failed_without_end_of_candidates(true)
+          .with_server_reflexive_gathering(ReflexiveGathering::Application)
+      })
+      .turn(|turn| {
+        turn
+          .with_relay_gathering(RelayGathering::Application)
+          .with_over_streams(false)
       })
       // A new DTLS association (a peer's new `a=tls-id`, the engine's SRTP
       // re-keying) keeps the sockets this driver has: one per family, or a
@@ -3044,27 +3141,43 @@ impl Peer {
       // section 5.1's new 3-tuple is left to the peer). The engine's default
       // would refuse their addresses and wait for candidates on new ports.
       .dtls(|dtls| dtls.with_new_association_on_previous_addresses(true))
-      .sctp(|sctp| {
-        sctp.with_max_message_size(SctpMaxMessageSize::Bounded(
-          net
-            .and_then(|n| n.max_message_size)
-            .unwrap_or(SctpMaxMessageSize::MAX_MESSAGE_SIZE),
-        ))
-      })
       // ECN (L4S): the engine marks the RTP of a stream that negotiated
       // `ack ccfb` ECT(1) and counts the codepoints datagrams arrive with,
       // which the UDP sockets carry both ways where the platform lets them
       // (`crate::ecn`). Over ICE-TCP and TURN relays nothing is marked on
       // the wire, which the remote's feedback reports as bleached.
-      .congestion(|congestion| congestion.with_ecn(crate::ecn::supported()))
-      // A bundle-only section of an initial offer (every section but the
-      // first under `max-bundle`, a second section of one media type under
-      // `balanced`) in the form browsers take: `a=rtcp-mux` and the group's
-      // ICE credentials in it (rtci's `Chrome` profile value). Chromium,
-      // WebKit and Firefox refuse the RFC 9143 / RFC 9429 section 5.2.1 form
-      // ("rtcp-mux must be enabled when BUNDLE is enabled."), and this side
-      // offers to browsers.
-      .sdp(|sdp| sdp.with_bundle_only_sections_in_browser_form(true));
+      .congestion(|congestion| congestion.with_ecn(crate::ecn::supported()));
+    if options.behaviour_profile.is_none() {
+      settings = settings
+        .ice(|ice| {
+          // An app that never relays the peer's end-of-candidates (the common
+          // `if (e.candidate) pc.addIceCandidate(e.candidate)`) still reaches
+          // `failed` once the RFC 8863 PAC timer runs out, as Chrome, Safari
+          // and Firefox do, instead of staying `disconnected` for ever.
+          ice.with_failed_without_end_of_candidates(true)
+        })
+        .sctp(|sctp| {
+          sctp.with_max_message_size(SctpMaxMessageSize::Bounded(
+            net
+              .and_then(|n| n.max_message_size)
+              .unwrap_or(SctpMaxMessageSize::MAX_MESSAGE_SIZE),
+          ))
+        })
+        // A bundle-only section of an initial offer (every section but the
+        // first under `max-bundle`, a second section of one media type under
+        // `balanced`) in the form browsers take: `a=rtcp-mux` and the group's
+        // ICE credentials in it (rtci's `Chrome` profile value). Chromium,
+        // WebKit and Firefox refuse the RFC 9143 / RFC 9429 section 5.2.1 form
+        // ("rtcp-mux must be enabled when BUNDLE is enabled."), and this side
+        // offers to browsers.
+        .sdp(|sdp| sdp.with_bundle_only_sections_in_browser_form(true));
+    } else if let Some(max_message_size) = net.and_then(|n| n.max_message_size)
+    {
+      settings = settings.sctp(|sctp| {
+        sctp
+          .with_max_message_size(SctpMaxMessageSize::Bounded(max_message_size))
+      });
+    }
     if let Some(net) = net {
       settings = settings.ice(|mut ice| {
         ice = ice.with_lite(net.ice_lite);
@@ -3074,14 +3187,18 @@ impl Peer {
         ice
       });
     }
-    // mDNS: what the network asks for (resolving the peer's `.local`
-    // candidates by default, as browsers do), when it can be used here.
-    // A gate that hasn't answered yet leaves the connection resolving names
-    // only, once it allows (publishing them needs the socket now).
+    // mDNS: what `options.mdns_mode` or the network asks for (resolving the
+    // peer's `.local` candidates by default, as browsers do), when it can be
+    // used here. A gate that hasn't answered yet leaves the connection
+    // resolving names only, once it allows (publishing them needs the socket
+    // now).
     let gate = GateCache::new(guard);
     let mut mdns_note = None;
     let mut mdns_token = None;
-    let mdns_mode = match net.map(|n| n.mdns).unwrap_or_default() {
+    let wanted_mdns = options
+      .mdns_mode
+      .unwrap_or_else(|| net.map(|n| n.mdns).unwrap_or_default());
+    let mdns_mode = match wanted_mdns {
       MdnsMode::Off => MdnsMode::Off,
       wanted => {
         match crate::rt::poll_now(Box::pin(mdns_permitted(gate.clone()))) {
@@ -3169,7 +3286,7 @@ impl Peer {
       .with_media_engine(media_engine)
       .with_interceptor_registry(registry)
       .build(Instant::now())
-      .map_err(rtc_err)?;
+      .map_err(config_err)?;
     let (recv_tx, recv_rx) = mpsc::channel(RECV_QUEUE);
     let mut events = VecDeque::new();
     if let Some(note) = mdns_note {
@@ -3340,6 +3457,67 @@ impl Peer {
     Ok(sdp)
   }
 
+  /// Returns a snapshot of the engine's current [`RTCConfiguration`]
+  /// (W3C `getConfiguration()`).
+  pub fn configuration(&self) -> RTCConfiguration {
+    self.core.borrow().pc.get_configuration().clone()
+  }
+
+  /// W3C `RTCPeerConnection.setConfiguration()` (RFC 9429 §4.1.18): validates
+  /// immutable members (`bundle_policy`, `certificates`, and
+  /// `ice_candidate_pool_size` once a local description has been set) through
+  /// `rtci`'s [`RTCPeerConnection::set_configuration`], updates ICE servers,
+  /// `ice_transport_policy` (`relay_only`), candidate pool size, and optional
+  /// TLS configuration, and flags `needs_ice_restart` in the engine if
+  /// gathering has already started.
+  pub fn set_configuration(
+    &self,
+    config: PeerConfiguration,
+  ) -> Result<(), Error> {
+    self.guarded(|core| {
+      let current = core.pc.get_configuration();
+      let certificates = config
+        .certificates
+        .unwrap_or_else(|| current.certificates().to_vec());
+      let ice_servers: Vec<RTCIceServer> = config
+        .ice_servers
+        .iter()
+        .map(IceServerSpec::to_rtc_ice_server)
+        .collect();
+      let ice_transport_policy = if config.relay_only {
+        RTCIceTransportPolicy::Relay
+      } else {
+        RTCIceTransportPolicy::All
+      };
+      let rtc_config = RTCConfigurationBuilder::new()
+        .with_ice_servers(ice_servers)
+        .with_ice_transport_policy(ice_transport_policy)
+        .with_bundle_policy(config.bundle_policy)
+        .with_rtcp_mux_policy(current.rtcp_mux_policy())
+        .with_peer_identitys(current.peer_identity().to_owned())
+        .with_certificates(certificates)
+        .with_ice_candidate_pool_size(config.ice_candidate_pool_size)
+        .with_rtp_header_encryption_policy(
+          current.rtp_header_encryption_policy(),
+        )
+        .with_always_negotiate_data_channels(
+          current.always_negotiate_data_channels(),
+        )
+        .with_target_latency(current.target_latency())
+        .build();
+      core.pc.set_configuration(rtc_config).map_err(config_err)?;
+      core.options.ice_servers = config.ice_servers;
+      core.options.relay_only = config.relay_only;
+      core.options.ice_candidate_pool_size = config.ice_candidate_pool_size;
+      if config.tls.is_some() {
+        core.options.tls = config.tls;
+      }
+      Ok(())
+    })?;
+    self.poke();
+    Ok(())
+  }
+
   /// `setConfiguration`: the ICE servers and policy the next gathering
   /// (an ICE restart) uses.
   pub fn set_ice_servers(
@@ -3349,6 +3527,33 @@ impl Peer {
     tls: Option<Arc<rustls::ClientConfig>>,
   ) {
     let mut core = self.core.borrow_mut();
+    if !self.closed.get() {
+      let current = core.pc.get_configuration();
+      let ice_servers: Vec<RTCIceServer> =
+        specs.iter().map(IceServerSpec::to_rtc_ice_server).collect();
+      let ice_transport_policy = if relay_only {
+        RTCIceTransportPolicy::Relay
+      } else {
+        RTCIceTransportPolicy::All
+      };
+      let rtc_config = RTCConfigurationBuilder::new()
+        .with_ice_servers(ice_servers)
+        .with_ice_transport_policy(ice_transport_policy)
+        .with_bundle_policy(current.bundle_policy())
+        .with_rtcp_mux_policy(current.rtcp_mux_policy())
+        .with_peer_identitys(current.peer_identity().to_owned())
+        .with_certificates(current.certificates().to_vec())
+        .with_ice_candidate_pool_size(current.ice_candidate_pool_size())
+        .with_rtp_header_encryption_policy(
+          current.rtp_header_encryption_policy(),
+        )
+        .with_always_negotiate_data_channels(
+          current.always_negotiate_data_channels(),
+        )
+        .with_target_latency(current.target_latency())
+        .build();
+      let _ = core.pc.set_configuration(rtc_config);
+    }
     core.options.ice_servers = specs;
     core.options.relay_only = relay_only;
     if tls.is_some() {

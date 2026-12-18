@@ -1,6 +1,6 @@
 [package]
 name = "rtci-host"
-version = "0.7.0"
+version = "0.8.0"
 authors.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,10 +11,16 @@ keywords = ["webrtc", "ice", "dtls", "sctp", "rtp"]
 categories = ["network-programming", "multimedia"]
 include = ["src/**/*", "README.md", "CHANGELOG.md", "LICENSE-*"]
 
+[features]
+default = ["crypto-aws-lc-rs", "deno-runtime"]
+crypto-aws-lc-rs = ["rtci/crypto-aws-lc-rs", "rustls/aws_lc_rs", "dep:aws-lc-rs"]
+crypto-ring = ["rtci/crypto-ring", "rustls/ring"]
+deno-runtime = ["dep:deno_unsync"]
+
 [dependencies]
-aws-lc-rs.workspace = true
+aws-lc-rs = { workspace = true, optional = true }
 bytes.workspace = true
-deno_unsync.workspace = true
+deno_unsync = { workspace = true, optional = true }
 log.workspace = true
 netif.workspace = true
 quinn-udp.workspace = true

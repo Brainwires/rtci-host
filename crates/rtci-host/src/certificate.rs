@@ -133,24 +133,12 @@ pub fn generate_certificate(
           "Only the RSA public exponent 65537 is supported".to_string(),
         ));
       }
-      let size = match alg.modulus_length.unwrap_or(2048) {
-        2048 => aws_lc_rs::rsa::KeySize::Rsa2048,
-        3072 => aws_lc_rs::rsa::KeySize::Rsa3072,
-        4096 => aws_lc_rs::rsa::KeySize::Rsa4096,
-        other => {
-          return Err(not_supported(format!(
-            "An RSA modulus of {other} bits is not supported (2048, 3072 or 4096 are)"
-          )));
-        }
-      };
-      let pair = aws_lc_rs::rsa::KeyPair::generate(size).map_err(op_err)?;
-      let der = aws_lc_rs::encoding::AsDer::<
-        aws_lc_rs::encoding::Pkcs8V1Der<'static>,
-      >::as_der(&pair)
-      .map_err(op_err)?;
+      let der = crate::crypto_compat::generate_rsa_pkcs8_der(
+        alg.modulus_length.unwrap_or(2048),
+      )?;
       let key = provider
         .crypto()
-        .import_signing_key(SignatureScheme::RsaPkcs1Sha256, der.as_ref())
+        .import_signing_key(SignatureScheme::RsaPkcs1Sha256, &der)
         .map_err(op_err)?;
       (SignatureScheme::RsaPkcs1Sha256, key)
     }

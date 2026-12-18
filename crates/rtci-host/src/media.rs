@@ -39,6 +39,7 @@ use rtci::interceptor::StreamInfo;
 use rtci::interceptor::TaggedPacket;
 use rtci::media_stream::MediaStreamTrack;
 use rtci::peer_connection::RTCPeerConnectionBuilder;
+use rtci::peer_connection::configuration::BehaviourProfile;
 use rtci::peer_connection::configuration::interceptor_registry::CongestionFeedback;
 use rtci::peer_connection::configuration::interceptor_registry::DefaultInterceptorOptions;
 use rtci::peer_connection::configuration::interceptor_registry::configure_congestion_control;
@@ -111,18 +112,50 @@ fn rtp_mtu(datagram_limit: Option<usize>, expansion: usize) -> usize {
 /// TWCC, with a pacer) and RFC 8888 congestion control feedback (`ack
 /// ccfb`), which carries ECN.
 pub fn media_stack() -> Result<(MediaEngine, Registry), Error> {
-  media_stack_counting(Arc::default())
+  media_stack_counting(None, Arc::default())
+}
+
+/// Like [`media_stack`], configured for an explicit `rtci` [`BehaviourProfile`].
+pub fn media_stack_for_profile(
+  profile: BehaviourProfile,
+) -> Result<(MediaEngine, Registry), Error> {
+  media_stack_counting(Some(profile), Arc::default())
+}
+
+/// Attaches the host's default interceptor chain (NACK, RTCP reports, TWCC,
+/// GCC send-side congestion control, pacer, RFC 8888 CCFB, and standard header
+/// extensions) to a caller-configured [`MediaEngine`].
+///
+/// Useful with [`PeerOptions::media_stack`](crate::PeerOptions::media_stack)
+/// when an embedder wants to register an exact codec list without
+/// reimplementing the interceptor and congestion-control pipeline.
+pub fn media_stack_with_engine(
+  media_engine: MediaEngine,
+) -> Result<(MediaEngine, Registry), Error> {
+  media_stack_from_engine(media_engine, false, Arc::default())
 }
 
 /// [`media_stack`], with the pacer counting the packets its full queue
 /// refuses into `refusals` (a connection's `getStats()` reports them).
 pub(crate) fn media_stack_counting(
+  profile: Option<BehaviourProfile>,
   refusals: Arc<PacerRefusals>,
 ) -> Result<(MediaEngine, Registry), Error> {
-  let mut media_engine = MediaEngine::default();
+  let mut media_engine = match profile {
+    Some(profile) => MediaEngine::for_profile(profile),
+    None => MediaEngine::default(),
+  };
   media_engine
     .register_default_codecs()
     .map_err(crate::peer::rtc_err)?;
+  media_stack_from_engine(media_engine, profile.is_none(), refusals)
+}
+
+fn media_stack_from_engine(
+  mut media_engine: MediaEngine,
+  apply_legacy_browser_overrides: bool,
+  refusals: Arc<PacerRefusals>,
+) -> Result<(MediaEngine, Registry), Error> {
   // The defaults register RFC 4733 telephone events (RFC 7874 section 3),
   // at Opus' clock and at 8 kHz, for RTCDTMFSender: a second registration
   // here would put another format on a payload type the video RTX formats
@@ -132,28 +165,32 @@ pub(crate) fn media_stack_counting(
   // delivers inbound PLI and FIR to the application (here, an
   // `EncodedMediaTrack`'s `keyframerequest`): upstream ends them at the
   // chain's terminus.
-  // The audio level extensions (RFC 6464, RFC 6465) are offered in the
-  // clear only, as Chromium, WebKit and Firefox offer them (and as the 0.22
-  // engine did; rtci's `Chrome` profile value of
-  // `audio_level_encryption`). The default, best effort, offers each also in
-  // its RFC 6904 encrypted form and answers an offer that has both with the
-  // encrypted one and the clear one `a=extmap:<id>/inactive`: that answer's
-  // first "inactive" is then an extmap line's, not the section's direction
-  // (WPT `protocol/direction.html` changes the first one to make an invalid
-  // answer), and every audio section carries two mappings per extension.
-  // Answering, the engine still takes the encrypted form an offer has (RFC
-  // 6904 section 4.1). RFC 9335 cryptex (`rtpHeaderEncryptionPolicy`)
-  // encrypts every extension and is not affected.
+  // When no explicit `BehaviourProfile` was chosen, apply the browser-form
+  // overrides this host has always used:
+  // - Audio level extensions (RFC 6464, RFC 6465) offered in the clear only,
+  //   as Chromium, WebKit and Firefox offer them (rtci's `Chrome` profile
+  //   value of `audio_level_encryption`). The RFC default, best effort, offers
+  //   each also in its RFC 6904 encrypted form and answers an offer that has
+  //   both with the encrypted one and the clear one `a=extmap:<id>/inactive`:
+  //   that answer's first "inactive" is then an extmap line's, not the
+  //   section's direction (WPT `protocol/direction.html` changes the first one
+  //   to make an invalid answer), and every audio section carries two mappings
+  //   per extension. Answering, the engine still takes the encrypted form an
+  //   offer has (RFC 6904 section 4.1). RFC 9335 cryptex
+  //   (`rtpHeaderEncryptionPolicy`) encrypts every extension and is not
+  //   affected.
+  // - Incoming RTCP packets whose sender SSRC equals a local send SSRC never
+  //   trigger RFC 3550 section 8.2 SSRC collision resolution or BYE (rtci's
+  //   `Chrome` profile value of `rtcp_ssrc_collision_detection`, matching
+  //   libwebrtc): WebRTC SSRCs are SDP-signalled, and SFUs such as LiveKit
+  //   server v1.14.0 stamp the publisher's media SSRC as SenderSSRC in
+  //   upstream Receiver Reports and Extended Reports.
   let mut options =
     DefaultInterceptorOptions::for_profile(media_engine.behaviour_profile());
-  options.audio_level_encryption = RTCRtpHeaderExtensionEncryption::Clear;
-  // Incoming RTCP packets whose sender SSRC equals a local send SSRC never
-  // trigger RFC 3550 section 8.2 SSRC collision resolution or BYE (rtci's
-  // `Chrome` profile value of `rtcp_ssrc_collision_detection`, matching
-  // libwebrtc): WebRTC SSRCs are SDP-signalled, and SFUs such as LiveKit
-  // server v1.14.0 stamp the publisher's media SSRC as SenderSSRC in upstream
-  // Receiver Reports and Extended Reports.
-  options.rtcp_ssrc_collision_detection = false;
+  if apply_legacy_browser_overrides {
+    options.audio_level_encryption = RTCRtpHeaderExtensionEncryption::Clear;
+    options.rtcp_ssrc_collision_detection = false;
+  }
   let (registry, _handles) = register_default_interceptors_with_options(
     Registry::new(),
     &mut media_engine,
@@ -2540,7 +2577,7 @@ impl Core {
       };
       let (sequencer, timestamp) = kept.unwrap_or_else(|| {
         let mut start = [0u8; 4];
-        let _ = aws_lc_rs::rand::fill(&mut start);
+        crate::crypto_compat::fill_random(&mut start);
         (
           Box::new(rtci::rtp::sequence::new_random_sequencer()),
           u32::from_le_bytes(start),
@@ -2788,7 +2825,7 @@ impl Core {
       (codec.payload_type, codec.rtp_codec.clock_rate);
     let entry = self.media.dtmf.entry(key).or_insert_with(|| {
       let mut seed = [0u8; 6];
-      let _ = aws_lc_rs::rand::fill(&mut seed);
+      crate::crypto_compat::fill_random(&mut seed);
       (
         u16::from_le_bytes([seed[0], seed[1]]),
         u32::from_le_bytes([seed[2], seed[3], seed[4], seed[5]]),
