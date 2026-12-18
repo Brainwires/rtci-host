@@ -29,12 +29,14 @@
 //! # Threading
 //!
 //! The engine is single-threaded (`Rc` / `RefCell`). It spawns `!Send`
-//! tasks on the current thread: run it on a current-thread tokio runtime
-//! (as Deno does), or inside a [`tokio::task::LocalSet`].
+//! tasks on the current thread: run it inside a [`tokio::task::LocalSet`], or
+//! (with the `deno-runtime` feature enabled, on by default) on a
+//! current-thread tokio runtime directly.
 
 mod args;
 mod ask_gate;
 mod certificate;
+mod crypto_compat;
 mod ecn;
 mod encoded_frames;
 mod error;
@@ -98,14 +100,17 @@ pub use net_io::UdpOpts;
 pub use net_io::mdns_socket;
 pub use peer::IceServerSpec;
 pub use peer::JsEvent;
+pub use peer::MediaStackFactory;
 pub use peer::PairCandidate;
 pub use peer::Payload;
 pub use peer::Peer;
+pub use peer::PeerConfiguration;
 pub use peer::PeerDescriptions;
 pub use peer::PeerOptions;
 pub use peer::SelectedPair;
 pub use peer::ServerTransport;
 pub use peer::epoch_fields_relative;
+pub use rtci::peer_connection::configuration::BehaviourProfile;
 
 /// The media types the front ends pass and receive (transceivers, tracks,
 /// codecs, capabilities, frames).
@@ -121,6 +126,9 @@ pub mod media_types {
   pub use crate::media::TransceiverArg;
   pub use crate::media::TransceiverInfo;
   pub use crate::media::capabilities;
+  pub use crate::media::media_stack;
+  pub use crate::media::media_stack_for_profile;
+  pub use crate::media::media_stack_with_engine;
 }
 
 /// Whether the fake capture devices are on (`DENO_FAKE_MEDIA_DEVICES=1`).

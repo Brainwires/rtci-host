@@ -5,16 +5,20 @@
 
 use std::future::Future;
 
+#[cfg(feature = "deno-runtime")]
 use tokio::runtime::Handle;
+#[cfg(feature = "deno-runtime")]
 use tokio::runtime::RuntimeFlavor;
 use tokio_util::sync::CancellationToken;
 
 /// Spawns a `!Send` task on the current thread.
 ///
-/// On a current-thread runtime (Deno's, or an engine thread of its own) the
-/// task is spawned on the runtime itself, as `deno_core::unsync::spawn`
-/// does, so no `LocalSet` is needed. On any other runtime the caller must
-/// be inside a [`tokio::task::LocalSet`] (else `spawn_local` panics).
+/// With the `deno-runtime` feature enabled, a current-thread runtime (Deno's,
+/// or an engine thread of its own) spawns the task on the runtime itself via
+/// `deno_unsync::spawn`, so no `LocalSet` is needed. On any other runtime — or
+/// when `deno-runtime` is disabled — the caller must be inside a
+/// [`tokio::task::LocalSet`] (else `spawn_local` panics).
+#[cfg(feature = "deno-runtime")]
 pub(crate) fn spawn<F>(future: F)
 where
   F: Future + 'static,
@@ -28,6 +32,16 @@ where
   } else {
     drop(tokio::task::spawn_local(future));
   }
+}
+
+/// Spawns a `!Send` task on the current [`tokio::task::LocalSet`].
+#[cfg(not(feature = "deno-runtime"))]
+pub(crate) fn spawn<F>(future: F)
+where
+  F: Future + 'static,
+  F::Output: 'static,
+{
+  drop(tokio::task::spawn_local(future));
 }
 
 /// The engine's cancellation handle (`deno_core::CancelHandle` before).

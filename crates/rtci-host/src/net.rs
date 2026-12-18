@@ -801,7 +801,7 @@ pub fn bind_in_range(
   let (min, max) = range;
   let span = (max - min) as u32 + 1;
   let mut start = [0u8; 4];
-  let _ = aws_lc_rs::rand::fill(&mut start);
+  crate::crypto_compat::fill_random(&mut start);
   let start = u32::from_le_bytes(start) % span;
   let mut last = None;
   for i in 0..span {

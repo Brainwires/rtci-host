@@ -7,6 +7,30 @@ may break).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-18
+
+Browser-embedding release preparing `rtci-host` for pure-Rust embedders
+(such as Ladybird and Servo) while remaining 100% backwards-compatible for
+Denext and `rtci-ffi` under default features.
+
+### Added
+
+- Feature-gated crypto backends: `crypto-aws-lc-rs` (enabled by default) and
+  `crypto-ring` (`rtci/crypto-ring` + `rustls/ring`, zero `aws-lc-sys` build
+  dependencies).
+- Feature-gated `deno-runtime` (enabled by default): disabling it removes the
+  `deno_unsync` dependency and spawns `!Send` tasks directly on
+  `tokio::task::LocalSet`.
+- Additional `PeerOptions` configurability: `behaviour_profile`
+  (`Option<BehaviourProfile>`), `mdns_mode` (`Option<MdnsMode>`),
+  `ice_candidate_pool_size` (`u8`), and `media_stack`
+  (`Option<MediaStackFactory>`), plus `media_types::media_stack`,
+  `media_types::media_stack_for_profile`, and
+  `media_types::media_stack_with_engine` helpers.
+- `Peer::set_configuration(PeerConfiguration)` forwarding directly to `rtci`'s
+  `RTCPeerConnection::set_configuration` (RFC 9429 §4.1.18), plus
+  `Peer::configuration()` (`getConfiguration()`).
+
 ## [0.7.0] - 2026-12-16
 
 A 0.x minor bump because `rtci`'s types are in this crate's API.
