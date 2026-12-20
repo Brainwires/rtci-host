@@ -103,6 +103,26 @@ pub trait NetIo {
   fn route_probe(&self, peer: IpAddr) -> Option<IpAddr>;
 }
 
+/// Target UDP send/receive socket buffer sizes, tried largest-first so a
+/// platform or container cap (e.g. Linux `net.core.{r,w}mem_max`) falls back
+/// cleanly rather than staying at the OS default (~9 KiB for macOS UDP
+/// `SO_SNDBUF`, which drops video keyframe bursts with `ENOBUFS`).
+const UDP_BUFFER_SIZES: [usize; 4] =
+  [2 * 1024 * 1024, 1024 * 1024, 512 * 1024, 256 * 1024];
+
+fn configure_udp_buffers(socket: &socket2::Socket) {
+  for size in UDP_BUFFER_SIZES {
+    if socket.set_send_buffer_size(size).is_ok() {
+      break;
+    }
+  }
+  for size in UDP_BUFFER_SIZES {
+    if socket.set_recv_buffer_size(size).is_ok() {
+      break;
+    }
+  }
+}
+
 /// The operating system's sockets and resolver, unrouted.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PlainNetIo;
@@ -127,6 +147,7 @@ impl NetIo for PlainNetIo {
     if addr.is_ipv6() && opts.ipv6_only {
       socket.set_only_v6(true)?;
     }
+    configure_udp_buffers(&socket);
     socket.set_nonblocking(true)?;
     socket.bind(&addr.into())?;
     UdpSocket::from_std(socket.into())
@@ -275,6 +296,12 @@ pub fn mdns_socket(
 
 #[cfg(test)]
 mod tests {
+  use std::net::Ipv4Addr;
+  use std::net::SocketAddr;
+
+  use super::NetIo;
+  use super::PlainNetIo;
+  use super::UdpOpts;
   use super::lookup_name;
 
   #[test]
@@ -285,5 +312,24 @@ mod tests {
     assert_eq!(lookup_name("app.localhost"), "localhost");
     assert_eq!(lookup_name("App.Localhost."), "localhost");
     assert_eq!(lookup_name("localhost"), "localhost");
+  }
+
+  #[tokio::test]
+  async fn bind_udp_raises_socket_buffers() {
+    let token = crate::gate::GateToken::new(crate::gate::Reach::bind(
+      crate::gate::ReachKind::Bind,
+      crate::gate::Proto::Udp,
+      Ipv4Addr::LOCALHOST.into(),
+    ));
+    let addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0);
+    let socket = PlainNetIo
+      .bind_udp(&token, addr, UdpOpts::for_addr(addr))
+      .unwrap();
+    let sock_ref = socket2::SockRef::from(&socket);
+    let snd = sock_ref.send_buffer_size().unwrap();
+    let rcv = sock_ref.recv_buffer_size().unwrap();
+    // Should be well above macOS's ~9 KiB default UDP SO_SNDBUF.
+    assert!(snd >= 64 * 1024, "SO_SNDBUF too small: {snd}");
+    assert!(rcv >= 64 * 1024, "SO_RCVBUF too small: {rcv}");
   }
 }

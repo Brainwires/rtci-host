@@ -15,6 +15,8 @@
 //!   an estimated capture clock offset of 0 (the capture clock is this
 //!   machine's).
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
@@ -73,21 +75,98 @@ fn level_of(samples: impl Iterator<Item = i16>) -> Option<u8> {
   Some((-20.0 * rms.log10()).round().clamp(0.0, 127.0) as u8)
 }
 
+/// Precomputed O(1) lookup table for the fake microphone's mono Opus frames
+/// and their matching PCMU audio levels, with a fast length + TOC-byte reject
+/// filter so non-matching packets never hash or allocate.
+struct FakeOpusLevels {
+  min_len: usize,
+  max_len: usize,
+  toc_mask: [u64; 4],
+  levels: HashMap<&'static [u8], u8>,
+}
+
+impl FakeOpusLevels {
+  fn get() -> &'static Self {
+    static TABLE: OnceLock<FakeOpusLevels> = OnceLock::new();
+    TABLE.get_or_init(|| {
+      let Some((opus, _)) = crate::fake_media::clip("audio/opus", false) else {
+        return Self {
+          min_len: usize::MAX,
+          max_len: 0,
+          toc_mask: [0; 4],
+          levels: HashMap::new(),
+        };
+      };
+      let Some((pcmu, _)) = crate::fake_media::clip("audio/pcmu", false) else {
+        return Self {
+          min_len: usize::MAX,
+          max_len: 0,
+          toc_mask: [0; 4],
+          levels: HashMap::new(),
+        };
+      };
+      let mut min_len = usize::MAX;
+      let mut max_len = 0;
+      let mut toc_mask = [0u64; 4];
+      let mut levels = HashMap::with_capacity(opus.len());
+      for (frame, twin) in opus.iter().zip(pcmu.iter()) {
+        if let (Some(&toc), Some(level)) = (
+          frame.first(),
+          level_of(twin.iter().map(|b| ulaw_to_linear(*b))),
+        ) {
+          min_len = min_len.min(frame.len());
+          max_len = max_len.max(frame.len());
+          toc_mask[(toc >> 6) as usize] |= 1u64 << (toc & 63);
+          levels.insert(*frame, level);
+        }
+      }
+      Self {
+        min_len,
+        max_len,
+        toc_mask,
+        levels,
+      }
+    })
+  }
+
+  #[inline]
+  fn lookup(&self, frame: &[u8]) -> Option<u8> {
+    let len = frame.len();
+    if len < self.min_len || len > self.max_len {
+      return None;
+    }
+    let toc = frame[0];
+    if (self.toc_mask[(toc >> 6) as usize] & (1u64 << (toc & 63))) == 0 {
+      return None;
+    }
+    self.levels.get(frame).copied()
+  }
+}
+
 /// The audio level of an encoded frame, where its PCM is at hand (see the
 /// module documentation).
 pub fn audio_level(mime_type: &str, frame: &[u8]) -> Option<u8> {
-  match mime_type.to_ascii_lowercase().as_str() {
-    "audio/pcmu" => level_of(frame.iter().map(|b| ulaw_to_linear(*b))),
-    "audio/pcma" => level_of(frame.iter().map(|b| alaw_to_linear(*b))),
-    "audio/opus" => {
-      let (opus, _) = crate::fake_media::clip("audio/opus", false)?;
-      let index = opus.iter().position(|f| *f == frame)?;
-      let (pcmu, _) = crate::fake_media::clip("audio/pcmu", false)?;
-      let twin = pcmu.get(index)?;
-      level_of(twin.iter().map(|b| ulaw_to_linear(*b)))
-    }
-    _ => None,
+  audio_level_for(mime_type, frame, true)
+}
+
+/// Like [`audio_level`], skipping the fake-microphone Opus table when
+/// `allow_fake_opus` is `false` so real Opus packets return `None` in O(1)
+/// with zero allocations and zero table lookups.
+pub fn audio_level_for(
+  mime_type: &str,
+  frame: &[u8],
+  allow_fake_opus: bool,
+) -> Option<u8> {
+  if mime_type.eq_ignore_ascii_case("audio/opus") {
+    return allow_fake_opus.then(|| FakeOpusLevels::get().lookup(frame))?;
   }
+  if mime_type.eq_ignore_ascii_case("audio/pcmu") {
+    return level_of(frame.iter().map(|b| ulaw_to_linear(*b)));
+  }
+  if mime_type.eq_ignore_ascii_case("audio/pcma") {
+    return level_of(frame.iter().map(|b| alaw_to_linear(*b)));
+  }
+  None
 }
 
 /// The RFC 6464 one-byte payload: the V bit clear (no voice activity
@@ -140,7 +219,12 @@ mod tests {
     assert!((20..=22).contains(&level), "{level}");
     let (opus, _) = crate::fake_media::clip("audio/opus", false).unwrap();
     assert_eq!(audio_level("audio/opus", opus[10]), Some(level));
+    assert_eq!(audio_level("AUDIO/OPUS", opus[10]), Some(level));
     assert_eq!(audio_level("audio/opus", &[0x78, 1, 2, 3]), None);
+    // Real Opus fast path skips fake-microphone lookup completely.
+    assert_eq!(audio_level_for("audio/opus", opus[10], false), None);
+    assert_eq!(audio_level_for("audio/opus", &[0x78, 1, 2, 3], false), None);
+    assert_eq!(audio_level_for("audio/PCMU", pcmu[10], false), Some(level));
     assert_eq!(level_of([0i16; 160].into_iter()), Some(127));
   }
 

@@ -184,6 +184,23 @@ const MAX_TCP_LINKS: usize = 32;
 /// Frames queued for one ICE-TCP connection's writer; a full queue drops
 /// new ones, as a full UDP socket buffer would (ICE and DTLS retransmit).
 const TCP_WRITE_QUEUE: usize = 256;
+/// Frames queued for one TURN TCP/TLS connection's writer; a full queue drops
+/// new frames cleanly rather than growing memory without bound.
+const TURN_WRITE_QUEUE: usize = 512;
+/// How long DNS resolution for an ICE server may take.
+const TURN_RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a TCP connect to a TURN server may take.
+const TURN_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a TLS handshake with a TURN server may take.
+const TURN_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a single write to a TURN TCP/TLS stream may stall before aborting.
+const TURN_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum queued high-rate media events (`Rtp`, `MediaFrame`, `EncodedFrame`)
+/// in `Core::events` before the oldest media event is evicted.
+const MAX_QUEUED_MEDIA_EVENTS: usize = 1024;
+/// Soft cap on total queued events before evicting oldest data-channel
+/// messages; critical state-change and signaling events are never dropped.
+const MAX_QUEUED_EVENTS: usize = 4096;
 /// Frames held for a remote passive candidate while it is being dialled.
 const MAX_DIAL_QUEUE: usize = 8;
 /// How long dialling a remote passive candidate may take.
@@ -749,12 +766,21 @@ impl<P> JsEvent<P> {
   }
 }
 
-/// A datagram one of the readers received. `stream` is the index of the
+/// Identifies one TURN TCP/TLS stream within a specific ICE gathering
+/// generation, preventing stale events from a previous ICE restart generation
+/// from addressing or closing a newer generation's server client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StreamKey {
+  pub(crate) generation: u64,
+  pub(crate) id: u64,
+}
+
+/// A datagram one of the readers received. `stream` identifies the
 /// server client whose TCP/TLS connection carried it.
 pub(crate) struct Datagram {
   pub(crate) local: SocketAddr,
   pub(crate) from: SocketAddr,
-  pub(crate) stream: Option<usize>,
+  pub(crate) stream: Option<StreamKey>,
   /// Which kind of socket it came from.
   pub(crate) via: Via,
   pub(crate) data: BytesMut,
@@ -794,14 +820,16 @@ struct UdpEndpoint {
 
 enum ServerLink {
   Udp,
-  /// A TCP or TLS connection: frames for the writer task.
-  Stream(mpsc::UnboundedSender<Vec<u8>>),
+  /// A TCP or TLS connection: bounded queue of frames for the writer task.
+  Stream(mpsc::Sender<Vec<u8>>),
 }
 
 /// One STUN/TURN client, for one ICE server URL.
 struct ServerClient {
   url: String,
   client: TurnClient,
+  /// Unique monotonic id for TCP/TLS stream clients (matches `StreamKey::id`).
+  stream_id: Option<u64>,
   /// The client's local address: a host candidate address on the UDP
   /// socket, or the stream's local address.
   base: SocketAddr,
@@ -838,6 +866,14 @@ pub struct Core {
   pub(crate) options: PeerOptions,
   endpoints: Vec<UdpEndpoint>,
   servers: Vec<ServerClient>,
+  /// Monotonic generation incremented on every ICE restart (`regather`) so
+  /// stale TURN tasks and datagrams from prior generations are ignored.
+  server_generation: u64,
+  /// Monotonic id allocated to each TURN TCP/TLS stream client.
+  next_stream_id: u64,
+  /// Child cancellation token for the current gathering generation's TURN
+  /// resolve/connect/read tasks (cancelled on `regather` and on `shutdown`).
+  server_cancel: Cancel,
   gathering: GatherPhase,
   /// ICE server URLs still being resolved / connected before their client
   /// exists.
@@ -846,6 +882,12 @@ pub struct Core {
   binds_pending: bool,
   srflx_seen: HashSet<SocketAddr>,
   pub(crate) events: VecDeque<JsEvent>,
+  /// Number of high-rate media events (`Rtp`, `MediaFrame`, `EncodedFrame`)
+  /// currently queued in `events`.
+  queued_media_events: usize,
+  /// Whether we have already logged an event-queue overflow drop since the
+  /// last drain.
+  events_drop_logged: bool,
   allowed: HashSet<SocketAddr>,
   refused: HashSet<SocketAddr>,
   /// Peer IP -> the local IP the OS routes to it from (wildcard sockets).
@@ -1523,6 +1565,137 @@ fn stream_frame_len(buf: &[u8]) -> Option<usize> {
 }
 
 impl Core {
+  /// Returns whether `event` is a high-rate media frame/packet event that may
+  /// be evicted oldest-first when the host consumer falls behind.
+  fn is_media_event(event: &JsEvent) -> bool {
+    matches!(
+      event,
+      JsEvent::Rtp { .. }
+        | JsEvent::MediaFrame { .. }
+        | JsEvent::EncodedFrame { .. }
+    )
+  }
+
+  /// Pushes an event for JavaScript while bounding high-rate media/message
+  /// queues and coalescing duplicate `KeyFrameRequest` / `DataChannelSent`
+  /// events. Critical state-change, signaling, ICE, and lifecycle events are
+  /// never dropped.
+  pub(crate) fn push_event(&mut self, event: JsEvent) {
+    match event {
+      JsEvent::KeyFrameRequest { transceiver } => {
+        if self.events.iter().any(|e| {
+          matches!(e, JsEvent::KeyFrameRequest { transceiver: t } if *t == transceiver)
+        }) {
+          return;
+        }
+        self
+          .events
+          .push_back(JsEvent::KeyFrameRequest { transceiver });
+      }
+      JsEvent::DataChannelSent { channel, bytes } => {
+        for existing in self.events.iter_mut().rev() {
+          match existing {
+            JsEvent::DataChannelSent {
+              channel: c,
+              bytes: b,
+            } if *c == channel => {
+              *b += bytes;
+              return;
+            }
+            JsEvent::DataChannelClosing { channel: c }
+            | JsEvent::DataChannelClose { channel: c }
+              if *c == channel =>
+            {
+              break;
+            }
+            _ => {}
+          }
+        }
+        self
+          .events
+          .push_back(JsEvent::DataChannelSent { channel, bytes });
+      }
+      event if Self::is_media_event(&event) => {
+        while self.queued_media_events >= MAX_QUEUED_MEDIA_EVENTS {
+          if let Some(pos) = self.events.iter().position(Self::is_media_event) {
+            self.events.remove(pos);
+            self.queued_media_events =
+              self.queued_media_events.saturating_sub(1);
+            if !self.events_drop_logged {
+              self.events_drop_logged = true;
+              log::warn!(
+                "webrtc: event queue media cap ({MAX_QUEUED_MEDIA_EVENTS}) reached; evicting oldest media event"
+              );
+            }
+          } else {
+            self.queued_media_events = 0;
+            break;
+          }
+        }
+        self.queued_media_events += 1;
+        self.events.push_back(event);
+      }
+      event @ JsEvent::DataChannelMessage { .. } => {
+        if self.events.len() >= MAX_QUEUED_EVENTS {
+          if let Some(pos) = self.events.iter().position(Self::is_media_event) {
+            self.events.remove(pos);
+            self.queued_media_events =
+              self.queued_media_events.saturating_sub(1);
+          } else if let Some(pos) = self
+            .events
+            .iter()
+            .position(|e| matches!(e, JsEvent::DataChannelMessage { .. }))
+          {
+            self.events.remove(pos);
+            if !self.events_drop_logged {
+              self.events_drop_logged = true;
+              log::warn!(
+                "webrtc: event queue cap ({MAX_QUEUED_EVENTS}) reached; evicting oldest data channel message"
+              );
+            }
+          }
+        }
+        self.events.push_back(event);
+      }
+      event => {
+        self.events.push_back(event);
+      }
+    }
+  }
+
+  /// Closes every active TURN relay, flushes their release packets, cancels
+  /// the current generation's TURN resolve/read tasks, and advances
+  /// `server_generation` so stale stream events from the previous generation
+  /// are ignored.
+  fn close_servers(&mut self, now: Instant, next_cancel: Cancel) {
+    let mut udp_writes = Vec::new();
+    for server in &mut self.servers {
+      if let Some(relay) = server.relay
+        && let Ok(mut relay) = server.client.relay(relay)
+      {
+        let _ = relay.close(now);
+      }
+      while let Some(tx) = server.client.poll_write() {
+        match &server.link {
+          ServerLink::Stream(writer) => {
+            let _ = writer.try_send(tx.message.to_vec());
+          }
+          ServerLink::Udp => udp_writes.push(tx),
+        }
+      }
+    }
+    for tx in udp_writes {
+      if let Some(socket) = self.endpoint_for(tx.transport.local_addr) {
+        let _ = socket.try_send_to(&tx.message, tx.transport.peer_addr);
+      }
+    }
+    self.server_cancel.cancel();
+    self.server_cancel = next_cancel;
+    self.server_generation = self.server_generation.wrapping_add(1);
+    self.servers.clear();
+    self.srflx_seen.clear();
+  }
+
   /// The local description's first media section id, for candidates the
   /// engine reports without one (W3C: `sdpMid` of the bundled section).
   fn first_mid(&self) -> Option<String> {
@@ -1584,7 +1757,7 @@ impl Core {
     };
     if next != self.sctp_state {
       self.sctp_state = next;
-      self.events.push_back(JsEvent::SctpState { state: next });
+      self.push_event(JsEvent::SctpState { state: next });
     }
   }
 
@@ -1602,7 +1775,7 @@ impl Core {
       };
       let last = self.sent.insert(handle, now).unwrap_or(0);
       if now > last {
-        self.events.push_back(JsEvent::DataChannelSent {
+        self.push_event(JsEvent::DataChannelSent {
           channel: handle,
           bytes: (now - last) as f64,
         });
@@ -1630,7 +1803,7 @@ impl Core {
     };
     if state != self.dtls_state {
       self.dtls_state.clone_from(&state);
-      self.events.push_back(JsEvent::DtlsState { state });
+      self.push_event(JsEvent::DtlsState { state });
     }
   }
 
@@ -1705,7 +1878,7 @@ impl Core {
     error_code: u16,
     error_text: String,
   ) {
-    self.events.push_back(JsEvent::IceCandidateError {
+    self.push_event(JsEvent::IceCandidateError {
       address: base.map(|b| b.ip().to_string()),
       port: base.map(|b| b.port()),
       url: url.to_string(),
@@ -1721,10 +1894,10 @@ impl Core {
     }
     log::debug!("webrtc: connection failed: {why}");
     self.failed = true;
-    self.events.push_back(JsEvent::IceConnectionState {
+    self.push_event(JsEvent::IceConnectionState {
       state: "failed".to_string(),
     });
-    self.events.push_back(JsEvent::ConnectionState {
+    self.push_event(JsEvent::ConnectionState {
       state: "failed".to_string(),
     });
   }
@@ -1756,7 +1929,7 @@ impl Core {
       }
       Some(Err(message)) => {
         self.refused.insert(addr);
-        self.events.push_back(JsEvent::IceCandidateError {
+        self.push_event(JsEvent::IceCandidateError {
           address: Some(addr.ip().to_string()),
           port: Some(addr.port()),
           url: String::new(),
@@ -2368,7 +2541,14 @@ impl Core {
         progressed = true;
         match &server.link {
           ServerLink::Stream(writer) => {
-            let _ = writer.send(tx.message.to_vec());
+            if let Err(mpsc::error::TrySendError::Full(_)) =
+              writer.try_send(tx.message.to_vec())
+            {
+              log::debug!(
+                "webrtc: TURN stream write queue full for {}; dropping frame",
+                server.url
+              );
+            }
           }
           ServerLink::Udp => {
             if let Some(net) =
@@ -2538,7 +2718,7 @@ impl Core {
       self.checking_held = false;
       if !self.failed {
         self.checking_since = Some(now);
-        self.events.push_back(JsEvent::IceConnectionState {
+        self.push_event(JsEvent::IceConnectionState {
           state: "checking".to_string(),
         });
       }
@@ -2552,7 +2732,7 @@ impl Core {
     while let Some(event) = self.pc.poll_event() {
       match event {
         RTCPeerConnectionEvent::OnNegotiationNeededEvent => {
-          self.events.push_back(JsEvent::NegotiationNeeded)
+          self.push_event(JsEvent::NegotiationNeeded)
         }
         RTCPeerConnectionEvent::OnIceCandidateEvent(e) => {
           // The engine's end-of-candidates (a "" candidate) and its null
@@ -2575,7 +2755,7 @@ impl Core {
           }
           let ufrag = self.local_ufrag();
           let candidate = self.public_candidate(init.candidate);
-          self.events.push_back(JsEvent::IceCandidate {
+          self.push_event(JsEvent::IceCandidate {
             candidate,
             sdp_mid: mid.clone(),
             sdp_m_line_index: Some(0),
@@ -2584,7 +2764,7 @@ impl Core {
           });
         }
         RTCPeerConnectionEvent::OnIceCandidateErrorEvent(e) => {
-          self.events.push_back(JsEvent::IceCandidateError {
+          self.push_event(JsEvent::IceCandidateError {
             address: Some(e.address.clone()).filter(|a| !a.is_empty()),
             port: Some(e.port).filter(|p| *p != 0),
             url: e.url.clone(),
@@ -2592,11 +2772,10 @@ impl Core {
             error_text: e.error_text.clone(),
           })
         }
-        RTCPeerConnectionEvent::OnSignalingStateChangeEvent(s) => {
-          self.events.push_back(JsEvent::SignalingState {
+        RTCPeerConnectionEvent::OnSignalingStateChangeEvent(s) => self
+          .push_event(JsEvent::SignalingState {
             state: s.to_string(),
-          })
-        }
+          }),
         RTCPeerConnectionEvent::OnIceConnectionStateChangeEvent(s) => {
           // rtci 0.2's agent goes `completed` once both sides have ended
           // their candidates (`Agent::healthy_state`); the 0.22 engine
@@ -2640,7 +2819,7 @@ impl Core {
           self.checking_since =
             (state == "checking" && !self.failed).then_some(now);
           if !self.failed || state == "closed" {
-            self.events.push_back(JsEvent::IceConnectionState { state });
+            self.push_event(JsEvent::IceConnectionState { state });
           }
         }
         RTCPeerConnectionEvent::OnIceGatheringStateChangeEvent(s) => {
@@ -2660,7 +2839,7 @@ impl Core {
           {
             continue;
           }
-          self.events.push_back(JsEvent::IceGatheringState { state })
+          self.push_event(JsEvent::IceGatheringState { state })
         }
         RTCPeerConnectionEvent::OnConnectionStateChangeEvent(s) => {
           let state = s.to_string();
@@ -2672,7 +2851,7 @@ impl Core {
             self.ice_up_at = None;
           }
           if !self.failed || state == "closed" {
-            self.events.push_back(JsEvent::ConnectionState { state });
+            self.push_event(JsEvent::ConnectionState { state });
           }
         }
         RTCPeerConnectionEvent::OnDataChannel(dc) => {
@@ -2726,7 +2905,7 @@ impl Core {
             _ => continue,
           };
           if matches!(event, JsEvent::DataChannelOpen { .. }) {
-            self.events.push_back(event);
+            self.push_event(event);
           } else {
             closes.push(event);
           }
@@ -2754,16 +2933,48 @@ impl Core {
           );
           self.media.limit_datagrams(max_datagram);
         }
+        // The engine's pacer discarded media under `PacerQueueOverflow::Drop`:
+        // count it for `packetsDiscardedOnSend` / `bytesDiscardedOnSend`, log
+        // rate-limited, and reset any fake video cursor / signal a keyframe
+        // request so the sender recovers cleanly instead of stalling.
+        RTCPeerConnectionEvent::OnPacerDiscard {
+          sender,
+          rid,
+          frames,
+          packets,
+          octets,
+          target_bitrate,
+        } => {
+          self
+            .media
+            .pacer_refusals
+            .add_many(packets as u64, octets as u64);
+          if self.media.pacer_discard_logged_at.is_none_or(|t| {
+            now.saturating_duration_since(t) >= Duration::from_secs(1)
+          }) {
+            self.media.pacer_discard_logged_at = Some(now);
+            log::warn!(
+              "webrtc: pacer discarded {frames} frame(s) ({packets} packet(s), {octets} bytes) on sender {sender:?} (rid={rid:?}, target={target_bitrate:.0} bps)"
+            );
+          }
+          let index: usize = sender.into();
+          if let Some(key) = self.key_for_receiver_index(index) {
+            if let Some(cursor) = self.media.fake.get_mut(&key) {
+              cursor.next = 0;
+            }
+            self.push_event(JsEvent::KeyFrameRequest { transceiver: key });
+          }
+        }
         _ => {}
       }
     }
     while let Some(message) = self.pc.poll_read() {
       match message.message {
         RTCMessage::DataChannelMessage(handle, message) => {
-          self.events.push_back(JsEvent::DataChannelMessage {
+          self.push_event(JsEvent::DataChannelMessage {
             channel: handle as u32,
             text: message.is_string,
-            data: Payload::new(message.data.to_vec()),
+            data: Payload::new(message.data),
           });
         }
         RTCMessage::RtpPacket(track_id, packet) => {
@@ -2779,7 +2990,7 @@ impl Core {
             self.media.flowing.insert(key);
             let generation =
               self.media.unmute_generation.get(&key).copied().unwrap_or(0);
-            self.events.push_back(JsEvent::TrackUnmute {
+            self.push_event(JsEvent::TrackUnmute {
               transceiver: key,
               generation,
             });
@@ -2789,14 +3000,14 @@ impl Core {
           // wpt100:mediasink
           let sink = self.sink_packet(key, &packet, now);
           if let Some((width, height)) = sink.resize {
-            self.events.push_back(JsEvent::TrackResize {
+            self.push_event(JsEvent::TrackResize {
               transceiver: key,
               width,
               height,
             });
           }
           if let Some(frame) = sink.frame {
-            self.events.push_back(JsEvent::MediaFrame {
+            self.push_event(JsEvent::MediaFrame {
               transceiver: key,
               key_frame: frame.key_frame,
               mime_type: frame.mime_type,
@@ -2807,7 +3018,7 @@ impl Core {
             });
           }
           if let Some(frame) = self.receive_for_transform(key, &packet) {
-            self.events.push_back(JsEvent::EncodedFrame {
+            self.push_event(JsEvent::EncodedFrame {
               transceiver: key,
               data: Payload::new(frame.data),
               key_frame: frame.key_frame,
@@ -2826,9 +3037,9 @@ impl Core {
           if self.media.reading.contains(&key)
             && let Ok(bytes) = packet.marshal()
           {
-            self.events.push_back(JsEvent::Rtp {
+            self.push_event(JsEvent::Rtp {
               transceiver: key,
-              data: Payload::new(bytes.to_vec()),
+              data: Payload::new(bytes.freeze()),
             });
           }
         }
@@ -2840,15 +3051,15 @@ impl Core {
             if let Some(cursor) = self.media.fake.get_mut(&key) {
               cursor.next = 0;
             }
-            self
-              .events
-              .push_back(JsEvent::KeyFrameRequest { transceiver: key });
+            self.push_event(JsEvent::KeyFrameRequest { transceiver: key });
           }
         }
         _ => {}
       }
     }
-    self.events.extend(closes);
+    for close in closes {
+      self.push_event(close);
+    }
   }
 
   /// Ends gathering once every server answered or gave up.
@@ -2881,10 +3092,10 @@ impl Core {
     {
       self.checking_since = None;
       if !self.failed && !self.remote_gathered {
-        self.events.push_back(JsEvent::IceConnectionState {
+        self.push_event(JsEvent::IceConnectionState {
           state: "disconnected".to_string(),
         });
-        self.events.push_back(JsEvent::ConnectionState {
+        self.push_event(JsEvent::ConnectionState {
           state: "disconnected".to_string(),
         });
       }
@@ -2999,23 +3210,34 @@ impl Core {
         return;
       }
     }
-    if let (Some(index), Some(reason)) = (dg.stream, dg.closed.as_ref()) {
-      if let Some(server) = self.servers.get_mut(index) {
-        let (url, base) = (server.url.clone(), server.base);
-        server.binding = None;
-        server.allocate = None;
-        server.relay = None;
-        self.report_error(
-          &url,
-          Some(base),
-          ERROR_CODE_UNREACHABLE,
-          format!("The TURN connection ended: {reason}"),
-        );
+    if let Some(stream_key) = dg.stream {
+      if stream_key.generation != self.server_generation {
+        return;
       }
-      return;
-    }
-    if let Some(index) = dg.stream {
-      if let Some(server) = self.servers.get_mut(index) {
+      if let Some(reason) = dg.closed.as_ref() {
+        if let Some(server) = self
+          .servers
+          .iter_mut()
+          .find(|s| s.stream_id == Some(stream_key.id))
+        {
+          let (url, base) = (server.url.clone(), server.base);
+          server.binding = None;
+          server.allocate = None;
+          server.relay = None;
+          self.report_error(
+            &url,
+            Some(base),
+            ERROR_CODE_UNREACHABLE,
+            format!("The TURN connection ended: {reason}"),
+          );
+        }
+        return;
+      }
+      if let Some(server) = self
+        .servers
+        .iter_mut()
+        .find(|s| s.stream_id == Some(stream_key.id))
+      {
         let protocol = server.protocol();
         let _ = server.client.handle_read(TaggedBytesMut {
           now,
@@ -3035,6 +3257,7 @@ impl Core {
       matches!(s.link, ServerLink::Udp)
         && s.server == dg.from
         && s.base.port() == dg.local.port()
+        && s.base.is_ipv4() == dg.local.is_ipv4()
     }) {
       let base = server.base;
       let _ = server.client.handle_read(TaggedBytesMut {
@@ -3053,11 +3276,10 @@ impl Core {
     if self.relay_generation {
       return;
     }
-    let Some(endpoint) = self
-      .endpoints
-      .iter()
-      .position(|e| e.bound.port() == dg.local.port())
-    else {
+    let Some(endpoint) = self.endpoints.iter().position(|e| {
+      e.bound.port() == dg.local.port()
+        && e.bound.is_ipv4() == dg.local.is_ipv4()
+    }) else {
       return;
     };
     let local = self.local_for(endpoint, dg.from);
@@ -3103,13 +3325,18 @@ impl Peer {
       .with_ice_candidate_pool_size(options.ice_candidate_pool_size)
       .build();
     let pacer_refusals = Arc::<crate::media::PacerRefusals>::default();
-    let (media_engine, registry) = match options.media_stack.take() {
-      Some(factory) => factory()?,
-      None => crate::media::media_stack_counting(
-        options.behaviour_profile,
-        pacer_refusals.clone(),
-      )?,
-    };
+    let (media_engine, registry, interceptor_handles) =
+      match options.media_stack.take() {
+        Some(factory) => {
+          let (me, reg) = factory()?;
+          (me, reg, None)
+        }
+        None => {
+          let (me, reg, handles) =
+            crate::media::media_stack_with_handles(options.behaviour_profile)?;
+          (me, reg, Some(handles))
+        }
+      };
     // Messages up to 256 KiB, as browsers take (the engine's own default is
     // RFC 8841's 64 KiB); the connection's maxMessageSize is the smaller of
     // this and the peer's.
@@ -3298,17 +3525,24 @@ impl Peer {
         error_text: note,
       });
     }
+    let cancel = Cancel::new();
+    let server_cancel = cancel.child_token();
     let peer = Rc::new_cyclic(|this| Self {
       core: RefCell::new(Core {
         pc,
         options,
         endpoints: Vec::new(),
         servers: Vec::new(),
+        server_generation: 0,
+        next_stream_id: 0,
+        server_cancel,
         gathering: GatherPhase::NotStarted,
         resolving: 0,
         binds_pending: false,
         srflx_seen: HashSet::new(),
         events,
+        queued_media_events: 0,
+        events_drop_logged: false,
         allowed: HashSet::new(),
         refused: HashSet::new(),
         routes: HashMap::new(),
@@ -3322,6 +3556,7 @@ impl Peer {
         recv_rx: Some(recv_rx),
         media: MediaState {
           pacer_refusals,
+          interceptor_handles,
           ..Default::default()
         },
         transforms: Default::default(),
@@ -3359,7 +3594,7 @@ impl Peer {
       last_op: Cell::new(0),
       wake: Notify::new(),
       events_ready: Notify::new(),
-      cancel: Cancel::new(),
+      cancel,
       closed: Cell::new(false),
       driver_started: Cell::new(false),
     });
@@ -3385,6 +3620,17 @@ impl Peer {
 
   pub fn is_closed(&self) -> bool {
     self.closed.get()
+  }
+
+  /// The congestion controller's current target bitrate in bits per second,
+  /// when the connection uses the host's default interceptor chain.
+  pub fn target_bitrate_bps(&self) -> Option<f64> {
+    let core = self.core.borrow();
+    core
+      .media
+      .interceptor_handles
+      .as_ref()
+      .map(|h| h.transports.target_bitrate())
   }
 
   /// The panic boundary: runs `f` on the engine; a panic poisons the
@@ -3434,6 +3680,8 @@ impl Peer {
       {
         let mut core = self.core.borrow_mut();
         if !core.events.is_empty() {
+          core.queued_media_events = 0;
+          core.events_drop_logged = false;
           return Some(core.events.drain(..).collect());
         }
         if self.closed.get() {
@@ -3722,7 +3970,7 @@ impl Peer {
 
   /// Queues the `opdone` event for operation `op`.
   fn op_done(&self, op: u32, result: Result<(), Error>) {
-    self.core.borrow_mut().events.push_back(JsEvent::OpDone {
+    self.core.borrow_mut().push_event(JsEvent::OpDone {
       op,
       error: result.err(),
     });
@@ -4059,7 +4307,7 @@ impl Peer {
           negotiated: channel.negotiated(),
           priority: channel.priority(),
         };
-        core.events.push_back(open);
+        core.push_event(open);
       }
       Ok((handle, id))
     })?;
@@ -4358,7 +4606,7 @@ impl Peer {
           while let Some(tx) = server.client.poll_write() {
             match &server.link {
               ServerLink::Stream(writer) => {
-                let _ = writer.send(tx.message.to_vec());
+                let _ = writer.try_send(tx.message.to_vec());
               }
               ServerLink::Udp => udp_writes.push(tx),
             }
@@ -4373,7 +4621,7 @@ impl Peer {
     }
     if let Ok(mut core) = self.core.try_borrow_mut() {
       for op in unfinished {
-        core.events.push_back(JsEvent::OpDone {
+        core.push_event(JsEvent::OpDone {
           op,
           error: Some(Error::new(
             ErrorKind::InvalidState,
@@ -4381,6 +4629,7 @@ impl Peer {
           )),
         });
       }
+      core.server_cancel.cancel();
       core.servers.clear();
       core.endpoints.clear();
       core.tcp_links.clear();
@@ -4470,7 +4719,7 @@ impl Peer {
   /// under the current ICE candidate policy and servers. The engine dropped
   /// the previous generation's local candidates when it applied the restart.
   fn regather(self: &Rc<Self>) {
-    let specs = {
+    let (specs, generation, server_cancel) = {
       let mut core = self.core.borrow_mut();
       if core.gathering == GatherPhase::NotStarted {
         drop(core);
@@ -4487,7 +4736,7 @@ impl Peer {
       core.gathering = GatherPhase::Running;
       core.failed = false;
       core.local_gathered = 0;
-      core.events.push_back(JsEvent::IceGatheringState {
+      core.push_event(JsEvent::IceGatheringState {
         state: "gathering".to_string(),
       });
       let opts = core.gather_options();
@@ -4510,15 +4759,23 @@ impl Peer {
       if !core.options.relay_only {
         core.gather_tcp(&opts, gather_names);
       }
-      core.servers.clear();
+      // Close existing TURN allocations, cancel old generation's TURN stream
+      // readers / resolvers, and advance generation so stale events are ignored.
+      core.close_servers(Instant::now(), self.cancel.child_token());
       core.resolving = core.options.ice_servers.len();
-      core.options.ice_servers.clone()
+      (
+        core.options.ice_servers.clone(),
+        core.server_generation,
+        core.server_cancel.clone(),
+      )
     };
     for spec in specs {
       let peer = self.clone();
-      let cancel = self.cancel.clone();
+      let cancel = server_cancel.clone();
       crate::rt::spawn(async move {
-        let _ = add_server(peer, spec).or_cancel(cancel).await;
+        let _ = add_server(peer, spec, generation, cancel.clone())
+          .or_cancel(cancel)
+          .await;
       });
     }
     self.poke();
@@ -4533,7 +4790,7 @@ impl Peer {
       core.gathering = GatherPhase::Running;
       core.relay_generation = core.options.relay_only;
       core.binds_pending = true;
-      core.events.push_back(JsEvent::IceGatheringState {
+      core.push_event(JsEvent::IceGatheringState {
         state: "gathering".to_string(),
       });
       (core.options.network.clone(), core.gather_options())
@@ -4566,7 +4823,7 @@ impl Peer {
     if self.closed.get() {
       return;
     }
-    let specs = {
+    let (specs, generation, server_cancel) = {
       let mut core = self.core.borrow_mut();
       core.binds_pending = false;
       // (socket, bound address, host candidate addresses, own reader)
@@ -4646,13 +4903,19 @@ impl Peer {
         core.gather_tcp(&opts, gather_names);
       }
       core.resolving = core.options.ice_servers.len();
-      core.options.ice_servers.clone()
+      (
+        core.options.ice_servers.clone(),
+        core.server_generation,
+        core.server_cancel.clone(),
+      )
     };
     for spec in specs {
       let peer = self.clone();
-      let cancel = self.cancel.clone();
+      let cancel = server_cancel.clone();
       crate::rt::spawn(async move {
-        let _ = add_server(peer, spec).or_cancel(cancel).await;
+        let _ = add_server(peer, spec, generation, cancel.clone())
+          .or_cancel(cancel)
+          .await;
       });
     }
     self.poke();
@@ -4800,36 +5063,39 @@ fn spawn_udp_reader_via(
   );
 }
 
-/// Reads RFC 6544 frames off a TURN server stream into the driver's queue;
-/// when the stream ends, tells the driver why.
+/// Reads RFC 6544 frames off a TURN server stream into the driver's queue
+/// using a single `BytesMut` buffer with zero-copy `split_to`; when the
+/// stream ends, tells the driver why.
 async fn read_stream<R: tokio::io::AsyncRead + Unpin>(
   mut reader: R,
   local: SocketAddr,
   server: SocketAddr,
-  index: usize,
+  stream_key: StreamKey,
   tx: mpsc::Sender<Datagram>,
 ) {
-  let mut buf: Vec<u8> = Vec::with_capacity(RECV_BUFFER_SIZE);
-  let mut chunk = vec![0u8; RECV_BUFFER_SIZE];
+  let mut buf = BytesMut::with_capacity(RECV_BUFFER_SIZE * 2);
   let reason = 'read: loop {
-    let n = match reader.read(&mut chunk).await {
+    if buf.capacity() - buf.len() < RECV_BUFFER_SIZE {
+      buf.reserve(RECV_BUFFER_SIZE);
+    }
+    let n = match reader.read_buf(&mut buf).await {
       Ok(0) => break 'read "the server closed the connection".to_string(),
       Err(e) => break 'read e.to_string(),
       Ok(n) => n,
     };
-    buf.extend_from_slice(&chunk[..n]);
+    debug_assert!(n > 0);
     loop {
       match stream_frame_len(&buf) {
         None => break 'read "the server sent a malformed frame".to_string(),
         Some(0) => break,
         Some(len) => {
-          let frame: Vec<u8> = buf.drain(..len).collect();
+          let frame = buf.split_to(len);
           let dg = Datagram {
             local,
             from: server,
-            stream: Some(index),
+            stream: Some(stream_key),
             via: Via::Socket,
-            data: BytesMut::from(&frame[..]),
+            data: frame,
             closed: None,
             ecn: None,
           };
@@ -4844,7 +5110,7 @@ async fn read_stream<R: tokio::io::AsyncRead + Unpin>(
     .send(Datagram {
       local,
       from: server,
-      stream: Some(index),
+      stream: Some(stream_key),
       via: Via::Socket,
       data: BytesMut::new(),
       closed: Some(reason),
@@ -4855,36 +5121,43 @@ async fn read_stream<R: tokio::io::AsyncRead + Unpin>(
 
 async fn write_stream<W: tokio::io::AsyncWrite + Unpin>(
   mut writer: W,
-  mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
+  mut rx: mpsc::Receiver<Vec<u8>>,
 ) {
-  // A failed write also ends the read side, which reports it.
+  // A failed or timed-out write also ends the read side, which reports it.
   while let Some(frame) = rx.recv().await {
-    if writer.write_all(&frame).await.is_err() {
+    let wrote =
+      tokio::time::timeout(TURN_WRITE_TIMEOUT, writer.write_all(&frame)).await;
+    if !matches!(wrote, Ok(Ok(()))) {
       let _ = writer.shutdown().await;
       return;
     }
   }
+  let _ = tokio::time::timeout(TURN_WRITE_TIMEOUT, writer.shutdown()).await;
 }
 
 /// Opens the TCP (or TLS) connection to a stream TURN server and starts its
-/// reader and writer; returns the writer's queue and the local address.
+/// reader and writer; returns the bounded writer queue and the local address.
 async fn connect_stream(
   peer: &Rc<Peer>,
   token: &GateToken,
   spec: &IceServerSpec,
   server: SocketAddr,
-  index: usize,
-) -> Result<(mpsc::UnboundedSender<Vec<u8>>, SocketAddr), String> {
+  stream_key: StreamKey,
+  server_cancel: Cancel,
+) -> Result<(mpsc::Sender<Vec<u8>>, SocketAddr), String> {
   let io = peer.core.borrow().io.clone();
-  let tcp = io
-    .connect_tcp(token, None, server, Some(&spec.host))
-    .await
-    .map_err(|e| format!("Could not connect to {}: {e}", spec.url))?;
+  let tcp = tokio::time::timeout(
+    TURN_CONNECT_TIMEOUT,
+    io.connect_tcp(token, None, server, Some(&spec.host)),
+  )
+  .await
+  .map_err(|_| format!("Timed out connecting to {}", spec.url))?
+  .map_err(|e| format!("Could not connect to {}: {e}", spec.url))?;
   let _ = tcp.set_nodelay(true);
   let local = tcp.local_addr().map_err(|e| e.to_string())?;
-  let (writer_tx, writer_rx) = mpsc::unbounded_channel();
+  let (writer_tx, writer_rx) = mpsc::channel(TURN_WRITE_QUEUE);
   let recv_tx = peer.core.borrow().recv_tx.clone();
-  let cancel = peer.cancel.clone();
+  let peer_cancel = peer.cancel.clone();
   match spec.transport {
     ServerTransport::Tls => {
       let config = peer
@@ -4902,31 +5175,41 @@ async fn connect_stream(
         rustls_tokio_stream::TlsStream::new_client_side(tcp, conn, None);
       // Handshake first, so a refused certificate is reported now rather
       // than as a request timeout.
-      stream
-        .handshake()
+      tokio::time::timeout(TURN_TLS_HANDSHAKE_TIMEOUT, stream.handshake())
         .await
+        .map_err(|_| format!("TLS handshake with {} timed out", spec.url))?
         .map_err(|e| format!("TLS handshake with {} failed: {e}", spec.url))?;
       let (r, w) = stream.into_split();
       crate::rt::spawn(
-        read_stream(r, local, server, index, recv_tx).or_cancel(cancel.clone()),
+        read_stream(r, local, server, stream_key, recv_tx)
+          .or_cancel(server_cancel),
       );
-      crate::rt::spawn(write_stream(w, writer_rx).or_cancel(cancel));
+      crate::rt::spawn(write_stream(w, writer_rx).or_cancel(peer_cancel));
     }
     _ => {
       let (r, w) = tcp.into_split();
       crate::rt::spawn(
-        read_stream(r, local, server, index, recv_tx).or_cancel(cancel.clone()),
+        read_stream(r, local, server, stream_key, recv_tx)
+          .or_cancel(server_cancel),
       );
-      crate::rt::spawn(write_stream(w, writer_rx).or_cancel(cancel));
+      crate::rt::spawn(write_stream(w, writer_rx).or_cancel(peer_cancel));
     }
   }
   Ok((writer_tx, local))
 }
 
-/// Resolves one ICE server and starts its client.
-async fn add_server(peer: Rc<Peer>, spec: IceServerSpec) {
+/// Resolves one ICE server and starts its client for gathering `generation`.
+async fn add_server(
+  peer: Rc<Peer>,
+  spec: IceServerSpec,
+  generation: u64,
+  server_cancel: Cancel,
+) {
   let finish = |peer: &Rc<Peer>, error: Option<String>| {
     let mut core = peer.core.borrow_mut();
+    if core.server_generation != generation {
+      return;
+    }
     core.resolving = core.resolving.saturating_sub(1);
     if let Some(text) = error {
       core.report_error(&spec.url, None, ERROR_CODE_UNREACHABLE, text);
@@ -4953,17 +5236,28 @@ async fn add_server(peer: Rc<Peer>, spec: IceServerSpec) {
     }
   };
   let io = peer.core.borrow().io.clone();
-  let resolved: Vec<SocketAddr> =
-    match io.resolve(&token, &spec.host, spec.port).await {
-      Ok(addrs) => addrs,
-      Err(e) => {
-        finish(&peer, Some(format!("Could not resolve {}: {e}", spec.host)));
-        return;
-      }
-    };
+  let resolved: Vec<SocketAddr> = match tokio::time::timeout(
+    TURN_RESOLVE_TIMEOUT,
+    io.resolve(&token, &spec.host, spec.port),
+  )
+  .await
+  {
+    Ok(Ok(addrs)) => addrs,
+    Ok(Err(e)) => {
+      finish(&peer, Some(format!("Could not resolve {}: {e}", spec.host)));
+      return;
+    }
+    Err(_) => {
+      finish(&peer, Some(format!("Timed out resolving {}", spec.host)));
+      return;
+    }
+  };
   // A family the connection has a socket for (UDP), or any (TCP/TLS).
   let server = {
     let core = peer.core.borrow();
+    if core.server_generation != generation {
+      return;
+    }
     resolved.iter().copied().find(|server| {
       spec.transport != ServerTransport::Udp
         || core.endpoints.iter().any(|e| {
@@ -4995,7 +5289,7 @@ async fn add_server(peer: Rc<Peer>, spec: IceServerSpec) {
       return;
     }
   };
-  if peer.closed.get() {
+  if peer.closed.get() || peer.core.borrow().server_generation != generation {
     return;
   }
   let shared = peer
@@ -5016,8 +5310,7 @@ async fn add_server(peer: Rc<Peer>, spec: IceServerSpec) {
     );
     return;
   }
-  let index = peer.core.borrow().servers.len();
-  let (link, base) = match spec.transport {
+  let (link, base, stream_id) = match spec.transport {
     ServerTransport::Udp => {
       let base = {
         let mut core = peer.core.borrow_mut();
@@ -5033,7 +5326,7 @@ async fn add_server(peer: Rc<Peer>, spec: IceServerSpec) {
         // The permission gate allowed `server` above.
         core.local_address(endpoint, server, true)
       };
-      (ServerLink::Udp, base)
+      (ServerLink::Udp, base, None)
     }
     ServerTransport::Tcp | ServerTransport::Tls => {
       if !spec.turn {
@@ -5042,8 +5335,26 @@ async fn add_server(peer: Rc<Peer>, spec: IceServerSpec) {
         finish(&peer, None);
         return;
       }
-      match connect_stream(&peer, &token, &spec, server, index).await {
-        Ok((tx, local)) => (ServerLink::Stream(tx), local),
+      let id = {
+        let mut core = peer.core.borrow_mut();
+        if core.server_generation != generation {
+          return;
+        }
+        core.next_stream_id = core.next_stream_id.wrapping_add(1);
+        core.next_stream_id
+      };
+      let stream_key = StreamKey { generation, id };
+      match connect_stream(
+        &peer,
+        &token,
+        &spec,
+        server,
+        stream_key,
+        server_cancel,
+      )
+      .await
+      {
+        Ok((tx, local)) => (ServerLink::Stream(tx), local, Some(id)),
         Err(text) => {
           finish(&peer, Some(text));
           return;
@@ -5051,7 +5362,7 @@ async fn add_server(peer: Rc<Peer>, spec: IceServerSpec) {
       }
     }
   };
-  if peer.closed.get() {
+  if peer.closed.get() || peer.core.borrow().server_generation != generation {
     return;
   }
   let protocol = match link {
@@ -5094,12 +5405,16 @@ async fn add_server(peer: Rc<Peer>, spec: IceServerSpec) {
   };
   {
     let mut core = peer.core.borrow_mut();
+    if core.server_generation != generation {
+      return;
+    }
     // A server, not a remote candidate (ICE stays `new` without one).
     core.allowed.insert(server);
     let now = Instant::now();
     let mut entry = ServerClient {
       url: spec.url.clone(),
       client,
+      stream_id,
       base,
       server,
       link,
@@ -5295,5 +5610,323 @@ mod relayed_tests {
     assert!(
       find_relayed(&recent, relay, &[0x40, 0, 0, 3, 22, 254, 253]).is_none()
     );
+  }
+}
+
+#[cfg(test)]
+mod perf_audit_tests {
+  use std::net::Ipv4Addr;
+  use std::net::Ipv6Addr;
+
+  use super::*;
+  use crate::gate::DenyAllGate;
+  use crate::net_io::PlainNetIo;
+
+  fn dummy_peer() -> Rc<Peer> {
+    Peer::new(
+      PeerOptions {
+        mdns_mode: Some(MdnsMode::Off),
+        ..Default::default()
+      },
+      Rc::new(DenyAllGate),
+      Rc::new(PlainNetIo),
+    )
+    .unwrap()
+  }
+
+  fn dummy_stream_server(
+    url: &str,
+    stream_id: u64,
+    server: SocketAddr,
+    base: SocketAddr,
+  ) -> (ServerClient, mpsc::Receiver<Vec<u8>>) {
+    let (tx, rx) = mpsc::channel(TURN_WRITE_QUEUE);
+    let provider = rtci::crypto::default_provider().unwrap();
+    let client = TurnClient::new(
+      TurnClientConfig {
+        stun_serv_addr: server.to_string(),
+        turn_serv_addr: server.to_string(),
+        local_addr: base,
+        transport_protocol: TransportProtocol::TCP,
+        ..TurnClientConfig::default()
+      },
+      provider,
+    )
+    .unwrap();
+    (
+      ServerClient {
+        url: url.to_string(),
+        client,
+        stream_id: Some(stream_id),
+        base,
+        server,
+        link: ServerLink::Stream(tx),
+        binding: None,
+        allocate: None,
+        relay: Some("198.51.100.9:50000".parse().unwrap()),
+      },
+      rx,
+    )
+  }
+
+  #[test]
+  fn peer_exposes_target_bitrate_bps() {
+    let peer = dummy_peer();
+    assert_eq!(
+      peer.target_bitrate_bps(),
+      Some(rtci::interceptor::GCC_INITIAL_BITRATE)
+    );
+    peer.close();
+  }
+
+  #[test]
+  fn stale_turn_stream_events_are_ignored_after_ice_restart() {
+    let peer = dummy_peer();
+    let base: SocketAddr = "127.0.0.1:41000".parse().unwrap();
+    let srv_a: SocketAddr = "198.51.100.1:3478".parse().unwrap();
+    let srv_b: SocketAddr = "198.51.100.2:3478".parse().unwrap();
+
+    let (server0, _rx0) =
+      dummy_stream_server("turn:old.example", 1, srv_a, base);
+    let old_cancel = {
+      let mut core = peer.core.borrow_mut();
+      core.servers.push(server0);
+      core.server_cancel.clone()
+    };
+    assert!(!old_cancel.is_cancelled());
+
+    // Simulate ICE restart server teardown.
+    {
+      let mut core = peer.core.borrow_mut();
+      core.close_servers(Instant::now(), peer.cancel.child_token());
+      assert!(old_cancel.is_cancelled());
+      assert_eq!(core.server_generation, 1);
+      assert!(core.servers.is_empty());
+      let (server1, _rx1) =
+        dummy_stream_server("turn:new.example", 2, srv_b, base);
+      core.servers.push(server1);
+      core.events.clear();
+    }
+
+    // Stale closed event from generation 0 (with either old or colliding id)
+    // must be ignored and leave generation 1's relay intact.
+    for id in [1u64, 2u64] {
+      peer.core.borrow_mut().handle_datagram(Datagram {
+        local: base,
+        from: srv_a,
+        stream: Some(StreamKey { generation: 0, id }),
+        via: Via::Socket,
+        data: BytesMut::new(),
+        closed: Some("stale close".to_string()),
+        ecn: None,
+      });
+    }
+    {
+      let core = peer.core.borrow();
+      assert!(
+        core.events.is_empty(),
+        "stale TURN stream close must not emit IceCandidateError"
+      );
+      assert!(
+        core.servers[0].relay.is_some(),
+        "stale TURN stream close must not clear new generation's relay"
+      );
+    }
+
+    // Current-generation close event is handled properly.
+    peer.core.borrow_mut().handle_datagram(Datagram {
+      local: base,
+      from: srv_b,
+      stream: Some(StreamKey {
+        generation: 1,
+        id: 2,
+      }),
+      via: Via::Socket,
+      data: BytesMut::new(),
+      closed: Some("new close".to_string()),
+      ecn: None,
+    });
+    {
+      let core = peer.core.borrow();
+      assert!(core.servers[0].relay.is_none());
+      assert_eq!(core.events.len(), 1);
+      assert!(matches!(
+        &core.events[0],
+        JsEvent::IceCandidateError { url, .. } if url == "turn:new.example"
+      ));
+    }
+    peer.close();
+  }
+
+  #[test]
+  fn event_queue_bounds_media_and_coalesces_without_dropping_state() {
+    let peer = dummy_peer();
+    let mut core = peer.core.borrow_mut();
+    core.events.clear();
+
+    core.push_event(JsEvent::SignalingState {
+      state: "have-local-offer".to_string(),
+    });
+    for seq in 0..(MAX_QUEUED_MEDIA_EVENTS + 250) {
+      core.push_event(JsEvent::Rtp {
+        transceiver: 1,
+        data: Payload::new((seq as u32).to_be_bytes().to_vec()),
+      });
+    }
+    for _ in 0..5 {
+      core.push_event(JsEvent::KeyFrameRequest { transceiver: 1 });
+    }
+    core.push_event(JsEvent::DataChannelSent {
+      channel: 7,
+      bytes: 100.0,
+    });
+    core.push_event(JsEvent::DataChannelSent {
+      channel: 7,
+      bytes: 250.0,
+    });
+    core.push_event(JsEvent::ConnectionState {
+      state: "connected".to_string(),
+    });
+
+    assert_eq!(core.queued_media_events, MAX_QUEUED_MEDIA_EVENTS);
+    let rtp_seqs: Vec<u32> = core
+      .events
+      .iter()
+      .filter_map(|e| match e {
+        JsEvent::Rtp { data, .. } => {
+          Some(u32::from_be_bytes(data.as_bytes().try_into().unwrap()))
+        }
+        _ => None,
+      })
+      .collect();
+    assert_eq!(rtp_seqs.len(), MAX_QUEUED_MEDIA_EVENTS);
+    // Oldest 250 media events were evicted; newest are retained in order.
+    assert_eq!(*rtp_seqs.first().unwrap(), 250);
+    assert_eq!(
+      *rtp_seqs.last().unwrap(),
+      (MAX_QUEUED_MEDIA_EVENTS + 249) as u32
+    );
+
+    // State events are intact.
+    assert!(core.events.iter().any(|e| matches!(
+      e,
+      JsEvent::SignalingState { state } if state == "have-local-offer"
+    )));
+    assert!(core.events.iter().any(|e| matches!(
+      e,
+      JsEvent::ConnectionState { state } if state == "connected"
+    )));
+    // Duplicate KeyFrameRequest coalesced to 1.
+    let kfr_count = core
+      .events
+      .iter()
+      .filter(|e| matches!(e, JsEvent::KeyFrameRequest { transceiver: 1 }))
+      .count();
+    assert_eq!(kfr_count, 1);
+    // DataChannelSent coalesced and summed.
+    let dc_sent: Vec<f64> = core
+      .events
+      .iter()
+      .filter_map(|e| match e {
+        JsEvent::DataChannelSent { channel: 7, bytes } => Some(*bytes),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(dc_sent, vec![350.0]);
+    drop(core);
+    peer.close();
+  }
+
+  #[tokio::test]
+  async fn read_stream_frames_split_and_coalesced_packets() {
+    let (mut writer, reader) = tokio::io::duplex(4096);
+    let (tx, mut rx) = mpsc::channel(16);
+    let local: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+    let server: SocketAddr = "198.51.100.1:3478".parse().unwrap();
+    let key = StreamKey {
+      generation: 3,
+      id: 9,
+    };
+
+    let task = tokio::spawn(async move {
+      read_stream(reader, local, server, key, tx).await;
+    });
+
+    // Frame 1: 20-byte STUN Binding header (len = 0), delivered split across two writes.
+    let mut stun = [0u8; 20];
+    stun[0] = 0x01;
+    stun[1] = 0x01;
+    writer.write_all(&stun[..7]).await.unwrap();
+    tokio::task::yield_now().await;
+    writer.write_all(&stun[7..]).await.unwrap();
+
+    // Frame 2 + Frame 3 coalesced in one write:
+    // ChannelData with len=5 (padded to 4 + 8 = 12) + ChannelData with len=8 (4 + 8 = 12).
+    let mut ch1 = vec![0x40, 0x00, 0x00, 0x05, 1, 2, 3, 4, 5, 0, 0, 0];
+    let ch2 = [0x40, 0x01, 0x00, 0x08, 9, 8, 7, 6, 5, 4, 3, 2];
+    ch1.extend_from_slice(&ch2);
+    // Followed by a malformed header byte (top two bits = 0b11).
+    ch1.extend_from_slice(&[0xC0, 0x00, 0x00, 0x04]);
+    writer.write_all(&ch1).await.unwrap();
+    drop(writer);
+
+    let f1 = rx.recv().await.unwrap();
+    assert_eq!(f1.stream, Some(key));
+    assert!(f1.closed.is_none());
+    assert_eq!(&f1.data[..], &stun[..]);
+
+    let f2 = rx.recv().await.unwrap();
+    assert_eq!(f2.stream, Some(key));
+    assert_eq!(&f2.data[..], &ch1[..12]);
+
+    let f3 = rx.recv().await.unwrap();
+    assert_eq!(f3.stream, Some(key));
+    assert_eq!(&f3.data[..], &ch2[..]);
+
+    let end = rx.recv().await.unwrap();
+    assert_eq!(end.stream, Some(key));
+    assert_eq!(
+      end.closed.as_deref(),
+      Some("the server sent a malformed frame")
+    );
+    task.await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn dual_stack_shared_port_endpoint_lookup_matches_family() {
+    let peer = dummy_peer();
+    let v4_sock = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+      .await
+      .unwrap();
+    let port = v4_sock.local_addr().unwrap().port();
+    let Ok(v6_sock) =
+      tokio::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, port)).await
+    else {
+      // Skip if the host disables IPv6 loopback or the port collided.
+      peer.close();
+      return;
+    };
+    let v4_addr = v4_sock.local_addr().unwrap();
+    let v6_addr = v6_sock.local_addr().unwrap();
+    assert_eq!(v4_addr.port(), v6_addr.port());
+
+    let mut core = peer.core.borrow_mut();
+    let i4 =
+      core.add_endpoint_for_test(v4_sock, vec![Ipv4Addr::LOCALHOST.into()]);
+    let i6 =
+      core.add_endpoint_for_test(v6_sock, vec![Ipv6Addr::LOCALHOST.into()]);
+    assert_ne!(i4, i6);
+
+    let find_endpoint = |local: SocketAddr| {
+      core.endpoints.iter().position(|e| {
+        e.bound.port() == local.port() && e.bound.is_ipv4() == local.is_ipv4()
+      })
+    };
+    assert_eq!(find_endpoint(v4_addr), Some(i4));
+    assert_eq!(find_endpoint(v6_addr), Some(i6));
+    assert!(core.endpoint_for(v4_addr).is_some());
+    assert!(core.endpoint_for(v6_addr).is_some());
+    drop(core);
+    peer.close();
   }
 }

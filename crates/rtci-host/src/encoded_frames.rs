@@ -211,8 +211,7 @@ impl FrameAssembler {
     header: &rtci::rtp::Header,
     payload: &Bytes,
   ) -> Option<ReceivedFrame> {
-    let mime = self.mime_type.to_ascii_lowercase();
-    if self.depacketizer.is_none() && !mime.starts_with("audio/") {
+    if self.depacketizer.is_none() && !self.audio {
       return None; // AV1 or an unknown video codec.
     }
     let seq = header.sequence_number;
@@ -243,15 +242,15 @@ impl FrameAssembler {
       self.current = None;
       self.lose();
     }
-    let head = match &self.depacketizer {
-      Some(d) => d.is_partition_head(payload),
-      None => true,
-    };
-    if self.current.is_none() {
+    let starting = self.current.is_none();
+    if starting {
+      let head = match &self.depacketizer {
+        Some(d) => d.is_partition_head(payload),
+        None => true,
+      };
       if !head {
         return None; // The middle of a frame whose start was lost.
       }
-      self.current = Some((header.timestamp, seq, seq, Vec::new()));
       self.current_extensions = FrameExtensions::default();
     }
     let bytes = match &mut self.depacketizer {
@@ -271,14 +270,26 @@ impl FrameAssembler {
         Some(d) => d.is_partition_tail(header.marker, payload),
         None => header.marker,
       };
-    let (ts, first, next, buf) = self.current.as_mut()?;
-    buf.extend_from_slice(&bytes);
-    *next = seq.wrapping_add(1);
-    if !tail {
-      return None;
-    }
-    let (ts, first, data) = (*ts, *first, std::mem::take(buf));
-    self.current = None;
+    let (ts, first, data) = if starting && tail {
+      (header.timestamp, seq, Vec::from(bytes))
+    } else {
+      let (ts, first, next, buf) = self.current.get_or_insert_with(|| {
+        (
+          header.timestamp,
+          seq,
+          seq,
+          Vec::with_capacity(bytes.len() * 2),
+        )
+      });
+      buf.extend_from_slice(&bytes);
+      *next = seq.wrapping_add(1);
+      if !tail {
+        return None;
+      }
+      let out = (*ts, *first, std::mem::take(buf));
+      self.current = None;
+      out
+    };
     if data.is_empty() {
       return None;
     }
