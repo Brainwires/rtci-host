@@ -53,20 +53,38 @@ pub fn clip(
   mime_type: &str,
   stereo: bool,
 ) -> Option<(&'static [&'static [u8]], f64)> {
-  let mime = mime_type.to_ascii_lowercase();
-  Some(match mime.as_str() {
-    "audio/opus" if stereo => (clip!("opus-stereo.bin"), AUDIO_FRAME_MS),
-    "audio/opus" => (clip!("opus.bin"), AUDIO_FRAME_MS),
-    "audio/pcmu" => (clip!("pcmu.bin"), AUDIO_FRAME_MS),
-    "audio/pcma" => (clip!("pcma.bin"), AUDIO_FRAME_MS),
-    "audio/g722" => (clip!("g722.bin"), AUDIO_FRAME_MS),
-    "video/vp8" => (clip!("vp8.bin"), VIDEO_FRAME_MS),
-    "video/vp9" => (clip!("vp9.bin"), VIDEO_FRAME_MS),
-    "video/av1" => (clip!("av1.bin"), VIDEO_FRAME_MS),
-    "video/h264" => (clip!("h264.bin"), VIDEO_FRAME_MS),
-    "video/h265" => (clip!("h265.bin"), VIDEO_FRAME_MS),
-    _ => return None,
-  })
+  if mime_type.eq_ignore_ascii_case("audio/opus") {
+    return Some(if stereo {
+      (clip!("opus-stereo.bin"), AUDIO_FRAME_MS)
+    } else {
+      (clip!("opus.bin"), AUDIO_FRAME_MS)
+    });
+  }
+  if mime_type.eq_ignore_ascii_case("audio/pcmu") {
+    return Some((clip!("pcmu.bin"), AUDIO_FRAME_MS));
+  }
+  if mime_type.eq_ignore_ascii_case("audio/pcma") {
+    return Some((clip!("pcma.bin"), AUDIO_FRAME_MS));
+  }
+  if mime_type.eq_ignore_ascii_case("audio/g722") {
+    return Some((clip!("g722.bin"), AUDIO_FRAME_MS));
+  }
+  if mime_type.eq_ignore_ascii_case("video/vp8") {
+    return Some((clip!("vp8.bin"), VIDEO_FRAME_MS));
+  }
+  if mime_type.eq_ignore_ascii_case("video/vp9") {
+    return Some((clip!("vp9.bin"), VIDEO_FRAME_MS));
+  }
+  if mime_type.eq_ignore_ascii_case("video/av1") {
+    return Some((clip!("av1.bin"), VIDEO_FRAME_MS));
+  }
+  if mime_type.eq_ignore_ascii_case("video/h264") {
+    return Some((clip!("h264.bin"), VIDEO_FRAME_MS));
+  }
+  if mime_type.eq_ignore_ascii_case("video/h265") {
+    return Some((clip!("h265.bin"), VIDEO_FRAME_MS));
+  }
+  None
 }
 
 /// Where a sender is in its clip.

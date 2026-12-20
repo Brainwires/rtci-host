@@ -17,44 +17,31 @@
 //! JavaScript uses instead.
 
 use std::collections::HashMap;
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use bytes::Bytes;
-use rtci::interceptor::Attribute;
-use rtci::interceptor::AttributedPacket;
-use rtci::interceptor::CONGESTION_CONTROL_DEFAULT_PRUNE_HORIZON;
-use rtci::interceptor::GCC_INITIAL_BITRATE;
-use rtci::interceptor::Gcc;
-use rtci::interceptor::Interceptor;
-use rtci::interceptor::PacerBuilder;
-use rtci::interceptor::PacerInterceptor;
-use rtci::interceptor::Packet;
+use rtci::interceptor::DelayEstimator;
+use rtci::interceptor::EcnReaction;
+use rtci::interceptor::LossBasedEstimator;
+use rtci::interceptor::PacerQueueOverflow;
 use rtci::interceptor::Registry;
-use rtci::interceptor::Slot;
-use rtci::interceptor::StreamInfo;
-use rtci::interceptor::TaggedPacket;
+use rtci::interceptor::ThresholdTimeBase;
 use rtci::media_stream::MediaStreamTrack;
 use rtci::peer_connection::RTCPeerConnectionBuilder;
 use rtci::peer_connection::configuration::BehaviourProfile;
-use rtci::peer_connection::configuration::interceptor_registry::CongestionFeedback;
+use rtci::peer_connection::configuration::interceptor_registry::DefaultInterceptorHandles;
 use rtci::peer_connection::configuration::interceptor_registry::DefaultInterceptorOptions;
-use rtci::peer_connection::configuration::interceptor_registry::configure_congestion_control;
-use rtci::peer_connection::configuration::interceptor_registry::configure_congestion_control_feedback;
 use rtci::peer_connection::configuration::interceptor_registry::register_default_interceptors_with_options;
 use rtci::peer_connection::configuration::media_engine::MediaEngine;
 use rtci::peer_connection::cryptex::RTCRtpHeaderEncryptionPolicy;
 use rtci::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
 use rtci::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
-use rtci::rtcp::transport_feedbacks::cc_feedback_report::CcFeedbackReport;
-use rtci::rtcp::transport_feedbacks::transport_layer_cc::TransportLayerCc;
 use rtci::rtp::packetizer::Packetizer;
 use rtci::rtp_transceiver::RTCRtpTransceiverDirection;
 use rtci::rtp_transceiver::RTCRtpTransceiverInit;
-use rtci::rtp_transceiver::rtp_sender::RTCP_FB_ACK_CCFB;
 use rtci::rtp_transceiver::rtp_sender::RTCRtpCodec;
 use rtci::rtp_transceiver::rtp_sender::RTCRtpCodecParameters;
 use rtci::rtp_transceiver::rtp_sender::RTCRtpCodingParameters;
@@ -64,9 +51,7 @@ use rtci::rtp_transceiver::rtp_sender::RTCRtpHeaderExtensionEncryption;
 use rtci::rtp_transceiver::rtp_sender::RTCRtpHeaderExtensionToNegotiate;
 use rtci::rtp_transceiver::rtp_sender::RTCRtpSendParameters;
 use rtci::rtp_transceiver::rtp_sender::RtpCodecKind;
-use rtci::rtp_transceiver::rtp_sender::TYPE_RTCP_FB_ACK;
 use rtci::sansio::Protocol;
-use rtci::shared::marshal::MarshalSize;
 use rtci::shared::marshal::Unmarshal;
 use serde::Deserialize;
 use serde::Serialize;
@@ -105,21 +90,34 @@ fn rtp_mtu(datagram_limit: Option<usize>, expansion: usize) -> usize {
   mtu.saturating_sub(expansion).max(RTP_MTU_FLOOR)
 }
 
+#[inline]
+fn is_audio_mime(mime: &str) -> bool {
+  mime.len() >= 6 && mime[..6].eq_ignore_ascii_case("audio/")
+}
+
+#[inline]
+fn is_video_mime(mime: &str) -> bool {
+  mime.len() >= 6 && mime[..6].eq_ignore_ascii_case("video/")
+}
+
 /// The engine's media configuration: every codec browsers negotiate (Opus,
 /// G.722, PCMU/PCMA, VP8, VP9, H.264, AV1, H.265, RTX), the default
 /// interceptors (NACK, RTCP sender/receiver reports, TWCC feedback,
-/// simulcast header extensions), send-side congestion control (GCC over
-/// TWCC, with a pacer) and RFC 8888 congestion control feedback (`ack
-/// ccfb`), which carries ECN.
+/// simulcast header extensions), send-side congestion control (GCC with
+/// Trendline + LossBasedBweV2 + L4S Prague over negotiated TWCC / RFC 8888
+/// CCFB, recovery probing, and a bounded-drop pacer) preserving rtci's
+/// zero-vtable `DefaultMediaChain` fast path whenever possible.
 pub fn media_stack() -> Result<(MediaEngine, Registry), Error> {
-  media_stack_counting(None, Arc::default())
+  let (media_engine, registry, _) = media_stack_with_handles(None)?;
+  Ok((media_engine, registry))
 }
 
 /// Like [`media_stack`], configured for an explicit `rtci` [`BehaviourProfile`].
 pub fn media_stack_for_profile(
   profile: BehaviourProfile,
 ) -> Result<(MediaEngine, Registry), Error> {
-  media_stack_counting(Some(profile), Arc::default())
+  let (media_engine, registry, _) = media_stack_with_handles(Some(profile))?;
+  Ok((media_engine, registry))
 }
 
 /// Attaches the host's default interceptor chain (NACK, RTCP reports, TWCC,
@@ -132,15 +130,17 @@ pub fn media_stack_for_profile(
 pub fn media_stack_with_engine(
   media_engine: MediaEngine,
 ) -> Result<(MediaEngine, Registry), Error> {
-  media_stack_from_engine(media_engine, false, Arc::default())
+  let (media_engine, registry, _) =
+    media_stack_from_engine(media_engine, false)?;
+  Ok((media_engine, registry))
 }
 
-/// [`media_stack`], with the pacer counting the packets its full queue
-/// refuses into `refusals` (a connection's `getStats()` reports them).
-pub(crate) fn media_stack_counting(
+/// [`media_stack`], returning the engine's [`DefaultInterceptorHandles`] so
+/// the host can expose live congestion-control telemetry (such as target
+/// bitrate) without breaking `rtci`'s `DefaultMediaChain` fast path.
+pub(crate) fn media_stack_with_handles(
   profile: Option<BehaviourProfile>,
-  refusals: Arc<PacerRefusals>,
-) -> Result<(MediaEngine, Registry), Error> {
+) -> Result<(MediaEngine, Registry, DefaultInterceptorHandles), Error> {
   let mut media_engine = match profile {
     Some(profile) => MediaEngine::for_profile(profile),
     None => MediaEngine::default(),
@@ -148,14 +148,13 @@ pub(crate) fn media_stack_counting(
   media_engine
     .register_default_codecs()
     .map_err(crate::peer::rtc_err)?;
-  media_stack_from_engine(media_engine, profile.is_none(), refusals)
+  media_stack_from_engine(media_engine, profile.is_none())
 }
 
 fn media_stack_from_engine(
   mut media_engine: MediaEngine,
   apply_legacy_browser_overrides: bool,
-  refusals: Arc<PacerRefusals>,
-) -> Result<(MediaEngine, Registry), Error> {
+) -> Result<(MediaEngine, Registry, DefaultInterceptorHandles), Error> {
   // The defaults register RFC 4733 telephone events (RFC 7874 section 3),
   // at Opus' clock and at 8 kHz, for RTCDTMFSender: a second registration
   // here would put another format on a payload type the video RTX formats
@@ -166,106 +165,48 @@ fn media_stack_from_engine(
   // `EncodedMediaTrack`'s `keyframerequest`): upstream ends them at the
   // chain's terminus.
   // When no explicit `BehaviourProfile` was chosen, apply the browser-form
-  // overrides this host has always used:
-  // - Audio level extensions (RFC 6464, RFC 6465) offered in the clear only,
-  //   as Chromium, WebKit and Firefox offer them (rtci's `Chrome` profile
-  //   value of `audio_level_encryption`). The RFC default, best effort, offers
-  //   each also in its RFC 6904 encrypted form and answers an offer that has
-  //   both with the encrypted one and the clear one `a=extmap:<id>/inactive`:
-  //   that answer's first "inactive" is then an extmap line's, not the
-  //   section's direction (WPT `protocol/direction.html` changes the first one
-  //   to make an invalid answer), and every audio section carries two mappings
-  //   per extension. Answering, the engine still takes the encrypted form an
-  //   offer has (RFC 6904 section 4.1). RFC 9335 cryptex
-  //   (`rtpHeaderEncryptionPolicy`) encrypts every extension and is not
-  //   affected.
-  // - Incoming RTCP packets whose sender SSRC equals a local send SSRC never
-  //   trigger RFC 3550 section 8.2 SSRC collision resolution or BYE (rtci's
-  //   `Chrome` profile value of `rtcp_ssrc_collision_detection`, matching
-  //   libwebrtc): WebRTC SSRCs are SDP-signalled, and SFUs such as LiveKit
-  //   server v1.14.0 stamp the publisher's media SSRC as SenderSSRC in
-  //   upstream Receiver Reports and Extended Reports.
-  let mut options =
-    DefaultInterceptorOptions::for_profile(media_engine.behaviour_profile());
+  // overrides this host has always used (clear audio-level extensions,
+  // disabled RTCP SSRC collision rotation for SFUs like LiveKit, unpaced
+  // audio, and modern Chrome-grade GCC: Trendline + LossBasedBweV2 + L4S
+  // Prague). Note that we intentionally do NOT call `configure_congestion_control`,
+  // `.with(Slot::Pacer, ...)`, or `configure_congestion_control_feedback`
+  // after `register_default_interceptors_with_options`: doing so would
+  // clobber `BehaviourProfile::Chrome` back to legacy Kalman/Draft, drop
+  // per-RTP-session handles, and disable rtci's concrete `DefaultMediaChain`
+  // fast path.
+  let profile = media_engine.behaviour_profile();
+  let mut options = DefaultInterceptorOptions::for_profile(profile);
   if apply_legacy_browser_overrides {
     options.audio_level_encryption = RTCRtpHeaderExtensionEncryption::Clear;
     options.rtcp_ssrc_collision_detection = false;
+    options.pacer_audio_in_share = false;
+    options.gcc_delay_estimator = DelayEstimator::Trendline;
+    options.gcc_loss_based_estimator = LossBasedEstimator::LossBasedBweV2;
+    options.gcc_ecn_reaction = EcnReaction::L4sPrague;
+    options.gcc_threshold_time_base = ThresholdTimeBase::ArrivalCapped;
+    options.gcc_one_decrease_per_round_trip = true;
   }
-  let (registry, _handles) = register_default_interceptors_with_options(
+  if profile != BehaviourProfile::StrictRfc {
+    // Keep pacer queues bounded with drop + capacity-collapse flush + PLI
+    // (`OnPacerDiscard`) rather than draining stale frames over the target,
+    // and enable recovery probing after congestion drops.
+    options.pacer_queue_overflow = PacerQueueOverflow::Drop;
+    options.recovery_probing = true;
+  }
+  let (registry, handles) = register_default_interceptors_with_options(
     Registry::new(),
     &mut media_engine,
     &options,
   )
   .map_err(crate::peer::rtc_err)?;
-  // Send-side congestion control: transport-wide sequence numbers on what
-  // leaves, GCC over the TWCC feedback that comes back, and a pacer at its
-  // estimate. The defaults already negotiate TWCC (`transport-cc` feedback and
-  // the header extension, deduplicated here) and record arrivals for the
-  // remote side; this takes the receiver's slot with the same recorder. The
-  // pacer only queues (bounded), and the driver releases from it at the
-  // engine's `poll_timeout`, so writes never wait on it. It paces at
-  // PACING_FACTOR times the estimate, and only while the remote's congestion
-  // feedback is in use: see [`FactorPacer`] for when it lets packets straight
-  // through instead, what the stats report then, and how a packet its full
-  // queue refuses is counted.
-  let registry = configure_congestion_control(
-    registry,
-    Gcc::default(),
-    CongestionFeedback::Twcc,
-    &mut media_engine,
-  )
-  .map_err(crate::peer::rtc_err)?
-  .with(Slot::Pacer, FactorPacer::new(refusals));
-  // RFC 8888 feedback beside TWCC: `a=rtcp-fb:<pt> ack ccfb` on every codec
-  // and the recorder that reports each received packet with the ECN
-  // codepoint it arrived with. A stream sends ECT(1) (L4S) only once `ack
-  // ccfb` is negotiated, since an L4S sender needs CE reported back; a peer
-  // that doesn't answer it (browsers, unless Chrome's field trial is on)
-  // negotiates without it and keeps TWCC alone. Where both are negotiated
-  // the send history keeps one record per packet, so a packet both report
-  // reaches the estimator once.
-  let registry =
-    configure_congestion_control_feedback(registry, &mut media_engine);
   register_header_extensions(&mut media_engine)?;
-  Ok((media_engine, registry))
+  Ok((media_engine, registry, handles))
 }
 
-/// How much faster than the congestion controller's estimate the pacer lets
-/// packets out: libwebrtc's pacing factor (`kDefaultPaceMultiplier`, 2.5).
-/// The pacer smooths bursts (a key frame's packets); it is not what holds a
-/// sender to the estimate, which is the encoder's job in a browser.
-pub const PACING_FACTOR: f64 = 2.5;
-
-/// How long the pacer keeps pacing without congestion feedback: from the
-/// first packet of a stream that negotiated it, and from each report after
-/// that. It is the congestion controller's own horizon
-/// (`DEFAULT_PRUNE_HORIZON`, 2 s): past it the send history has written off
-/// every packet the remote had not reported, so no report can still bring
-/// the estimate up to date, and holding packets at it would cap the
-/// connection at a number nothing measures. Remotes send TWCC every 50 to
-/// 250 ms (libwebrtc) and RFC 8888 reports about once per round trip, so
-/// this is eight reports or more: a few lost ones never trip it.
-pub const FEEDBACK_TIMEOUT: std::time::Duration =
-  CONGESTION_CONTROL_DEFAULT_PRUNE_HORIZON;
-
-/// The longest the pacer lets its queue grow, in the time it takes to drain:
-/// past it the pacer releases faster than the estimate, at what drains the
-/// queue in this time (libwebrtc's pacer queue time limit,
-/// `kMaxExpectedQueueLength`, 2 s). A source steadily above the estimate is
-/// then delayed by this much at most, rather than by however long its
-/// backlog takes at the estimate (minutes, at a low one).
-pub const QUEUE_TIME_LIMIT: std::time::Duration =
-  std::time::Duration::from_secs(2);
-
-/// The engine pacer's rate while [`FactorPacer`] is not pacing: high enough
-/// that what it still holds from before (packets queued while it was) goes
-/// at the next wake-up.
-const UNPACED_BITRATE: f64 = 1e9;
-
-/// The packets (and their bytes) a connection's pacer refused because its
-/// queue was full. Shared with the connection (`MediaState`), whose
-/// `getStats()` adds them to the selected candidate pair's
-/// `packetsDiscardedOnSend` / `bytesDiscardedOnSend`.
+/// The packets (and their bytes) a connection's pacer discarded because its
+/// queue overflowed or hit its time limit (`RTCPeerConnectionEvent::OnPacerDiscard`).
+/// Shared with the connection (`MediaState`), whose `getStats()` adds them to
+/// the selected candidate pair's `packetsDiscardedOnSend` / `bytesDiscardedOnSend`.
 #[derive(Default, Debug)]
 pub struct PacerRefusals {
   packets: AtomicU64,
@@ -282,429 +223,12 @@ impl PacerRefusals {
   }
 
   pub(crate) fn add(&self, bytes: usize) {
-    self.packets.fetch_add(1, Ordering::Relaxed);
-    self.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
-  }
-}
-
-/// The pacer slot: the engine's pacer at [`PACING_FACTOR`] times the
-/// congestion controller's estimate, while the remote's congestion feedback
-/// is in use, and a pass-through otherwise.
-///
-/// - **Which packets.** Those of a local video stream (its RTX and FEC
-///   SSRCs included) that negotiated feedback: the transport-wide sequence
-///   number extension (TWCC) or `ack ccfb` (RFC 8888). A stream that
-///   negotiated neither is never paced: the remote will not report on it, so
-///   the estimate never moves and pacing would hold it at the initial rate
-///   (GCC's 300 kb/s, so 750 kb/s here) for the life of the connection.
-///   Audio is never paced either: its rate is small and steady, and behind a
-///   video key frame in one queue it would arrive late (libwebrtc sends it
-///   ahead of video). The congestion controller still counts it.
-/// - **How fast.** At [`PACING_FACTOR`] times the estimate, or faster when
-///   the queue would take longer than [`QUEUE_TIME_LIMIT`] to drain at that:
-///   then at what drains it in that time.
-/// - **When.** While reports keep coming: TWCC or RFC 8888 feedback (or an
-///   estimate the controller made from one) went past within
-///   [`FEEDBACK_TIMEOUT`]. Before the first report the window runs from
-///   the first packet of a negotiated stream, at the initial rate, as a
-///   browser starts; a remote that negotiated feedback but sends none, or
-///   whose reports stop, gets pass-through once it passes, and pacing at the
-///   estimate again with its next report. What was queued then goes at
-///   once, and later packets of a stream wait behind it, so a stream's
-///   packets keep their order.
-/// - **Stats.** The estimate reaches `availableOutgoingBitrate` and
-///   `targetBitrate` only while it paces: from the first report (the
-///   initial rate until the controller moves it) to when reports stop, and
-///   again from the next one. Without feedback `availableOutgoingBitrate` is
-///   absent and `targetBitrate` is 0, as before any estimate: nothing is
-///   estimated, and nothing but the source and the path limits the rate.
-/// - **A full queue.** The engine pacer refuses a packet past its limit, as
-///   a congested path would drop it, without an error to its caller (the
-///   write reaches it later, from the driver). Each refusal is counted
-///   ([`PacerRefusals`]) and logged once per run of them.
-///
-/// The engine paces at the estimate itself (it adds no headroom of its own)
-/// and hands the same number to the stats, so the estimate stays what the
-/// stats report; only the rate this pacer releases at is scaled.
-pub(crate) struct FactorPacer {
-  pacer: PacerInterceptor,
-  /// The SSRCs (primary, RTX, FEC) of each bound local stream it paces
-  /// ([`paces`](Self::paces)), by its primary SSRC.
-  negotiated: HashMap<u32, Vec<u32>>,
-  /// The controller's latest estimate (GCC's initial one before any).
-  estimate: f64,
-  /// When the last report (or estimate) came by.
-  last_feedback: Option<Instant>,
-  /// Before any report: when a negotiated stream's first packet went out.
-  waiting_since: Option<Instant>,
-  /// Whether packets of negotiated streams are paced now.
-  paced: bool,
-  /// What the engine pacer holds, per SSRC in the order written: each
-  /// packet's sequence number, when it was written, and its bits. Per SSRC
-  /// because the engine pacer (rtci 0.4) shares its queue among the streams
-  /// by priority (RFC 8835 section 4.1): packets of different streams leave
-  /// interleaved, not in the order written, while each stream's leave in
-  /// its own order (a retransmission without RTX goes ahead of new media,
-  /// so a released packet is looked up by its sequence number).
-  held: HashMap<u32, VecDeque<(u16, Instant, f64)>>,
-  /// The bits in `held`.
-  held_bits: f64,
-  /// The latest instant handed in.
-  now: Option<Instant>,
-  /// Whether the stats hold an estimate this pacer let through.
-  estimate_reported: bool,
-  /// Packets let straight through, behind what the engine pacer releases.
-  passed: VecDeque<TaggedPacket>,
-  /// Attribute carriers for the stats (an estimate withdrawn).
-  carriers: VecDeque<TaggedPacket>,
-  refusals: Arc<PacerRefusals>,
-  /// In a run of refusals (logged at its first).
-  refusing: bool,
-}
-
-impl FactorPacer {
-  pub(crate) fn new(refusals: Arc<PacerRefusals>) -> Self {
-    Self::with_pacer(
-      PacerBuilder::new()
-        .with_target_bitrate(GCC_INITIAL_BITRATE * PACING_FACTOR)
-        // The queue's time limit is this pacer's (`rate`: drained faster
-        // past QUEUE_TIME_LIMIT, never discarded for its age), not the
-        // engine pacer's default, which drops what waited 2 s.
-        .with_queue_time_limit(None)
-        .build(),
-      refusals,
-    )
+    self.add_many(1, bytes as u64);
   }
 
-  pub(crate) fn with_pacer(
-    pacer: PacerInterceptor,
-    refusals: Arc<PacerRefusals>,
-  ) -> Self {
-    Self {
-      pacer,
-      negotiated: HashMap::new(),
-      estimate: GCC_INITIAL_BITRATE,
-      last_feedback: None,
-      waiting_since: None,
-      paced: true,
-      held: HashMap::new(),
-      held_bits: 0.0,
-      now: None,
-      estimate_reported: false,
-      passed: VecDeque::new(),
-      carriers: VecDeque::new(),
-      refusals,
-      refusing: false,
-    }
-  }
-
-  /// The estimate a packet on the read leg carries (the congestion
-  /// controller attaches it to the feedback that produced it).
-  fn estimate(msg: &TaggedPacket) -> Option<f64> {
-    match msg.message.get(&Attribute::TargetBitrateChanged {
-      bits_per_second: 0.0,
-    }) {
-      Some(Attribute::TargetBitrateChanged { bits_per_second }) => {
-        Some(*bits_per_second)
-      }
-      _ => None,
-    }
-  }
-
-  /// Whether an inbound packet is congestion feedback: a TWCC or an RFC
-  /// 8888 report.
-  fn is_feedback(msg: &TaggedPacket) -> bool {
-    let Packet::Rtcp(packets) = &msg.message.packet else {
-      return false;
-    };
-    packets.iter().any(|p| {
-      let p = p.as_any();
-      p.is::<TransportLayerCc>() || p.is::<CcFeedbackReport>()
-    })
-  }
-
-  /// Whether a stream is paced: video that negotiated feedback the remote
-  /// reports it with.
-  fn paces(info: &StreamInfo) -> bool {
-    !info.mime_type.to_ascii_lowercase().starts_with("audio/")
-      && Self::negotiates_feedback(info)
-  }
-
-  /// Whether a stream negotiated feedback the remote reports it with.
-  fn negotiates_feedback(info: &StreamInfo) -> bool {
-    info
-      .rtp_header_extensions
-      .iter()
-      .any(|e| e.uri == rtci::sdp::extmap::TRANSPORT_CC_URI)
-      || info
-        .rtcp_feedback
-        .iter()
-        .any(|f| f.typ == TYPE_RTCP_FB_ACK && f.parameter == RTCP_FB_ACK_CCFB)
-  }
-
-  fn is_negotiated(&self, ssrc: u32) -> bool {
-    self.negotiated.values().any(|ssrcs| ssrcs.contains(&ssrc))
-  }
-
-  /// Whether negotiated streams are to be paced at `now`.
-  fn pacing(&self, now: Instant) -> bool {
-    if self.negotiated.is_empty() {
-      return false;
-    }
-    match self.last_feedback.or(self.waiting_since) {
-      Some(since) => now.saturating_duration_since(since) < FEEDBACK_TIMEOUT,
-      None => true,
-    }
-  }
-
-  /// The rate the engine pacer releases at now: the scaled estimate, or,
-  /// when that is slower, what lets the queue out by the time its oldest
-  /// packet has waited [`QUEUE_TIME_LIMIT`] (libwebrtc's rule: the time left
-  /// is the limit less that wait, and at least a millisecond).
-  fn rate(&self) -> f64 {
-    if !self.paced {
-      return UNPACED_BITRATE;
-    }
-    let paced = self.estimate * PACING_FACTOR;
-    let oldest = self
-      .held
-      .values()
-      .filter_map(|queue| queue.front().map(|&(_, written, _)| written))
-      .min();
-    let (Some(oldest), Some(now)) = (oldest, self.now) else {
-      return paced;
-    };
-    let left = QUEUE_TIME_LIMIT
-      .saturating_sub(now.saturating_duration_since(oldest))
-      .max(std::time::Duration::from_millis(1));
-    paced.max(self.held_bits / left.as_secs_f64())
-  }
-
-  /// Records the latest instant handed in.
-  fn observe(&mut self, now: Instant) {
-    if self.now.is_none_or(|last| now > last) {
-      self.now = Some(now);
-    }
-  }
-
-  /// Hands the engine pacer [`rate`](Self::rate).
-  fn apply_rate(&mut self) {
-    let rate = self.rate();
-    self.pacer.pacer_mut().set_target_bitrate(rate);
-  }
-
-  /// Starts or stops pacing as feedback came or stopped.
-  fn update(&mut self, now: Instant) {
-    self.observe(now);
-    let paced = self.pacing(now);
-    if paced == self.paced {
-      return;
-    }
-    self.paced = paced;
-    self.apply_rate();
-    if !paced && self.estimate_reported {
-      // The stats stop reporting an estimate nothing is paced at.
-      self.estimate_reported = false;
-      let mut message = AttributedPacket::new(Packet::Rtcp(Vec::new()));
-      message.add(Attribute::TargetBitrateChanged {
-        bits_per_second: 0.0,
-      });
-      self.carriers.push_back(TaggedPacket {
-        now,
-        transport: Default::default(),
-        message,
-      });
-    }
-  }
-
-  /// A packet the engine pacer released: its entry leaves `held`. One that
-  /// was never held (padding the pacer made) changes nothing.
-  fn released(&mut self, ssrc: u32, sequence_number: u16) {
-    let Some(queue) = self.held.get_mut(&ssrc) else {
-      return;
-    };
-    let Some(at) = queue.iter().position(|&(seq, _, _)| seq == sequence_number)
-    else {
-      return;
-    };
-    let Some((_, _, bits)) = queue.remove(at) else {
-      return;
-    };
-    if queue.is_empty() {
-      self.held.remove(&ssrc);
-    }
-    self.held_bits = if self.held.is_empty() {
-      0.0
-    } else {
-      (self.held_bits - bits).max(0.0)
-    };
-  }
-
-  /// The engine pacer's target rate.
-  #[cfg(test)]
-  pub(crate) fn target_bitrate(&self) -> f64 {
-    self.pacer.pacer().target_bitrate()
-  }
-
-  /// The bits [`held`](Self::held) counts.
-  #[cfg(test)]
-  pub(crate) fn held_bits(&self) -> f64 {
-    self.held_bits
-  }
-}
-
-impl rtci::sansio::Protocol<TaggedPacket, TaggedPacket, ()> for FactorPacer {
-  type Rout = TaggedPacket;
-  type Wout = TaggedPacket;
-  type Eout = ();
-  type Error = rtci::interceptor::Error;
-  type Time = Instant;
-
-  fn handle_read(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
-    let estimate = Self::estimate(&msg);
-    let feedback = estimate.is_some() || Self::is_feedback(&msg);
-    if let Some(bits_per_second) = estimate {
-      self.estimate = bits_per_second;
-    }
-    if feedback {
-      self.last_feedback = Some(msg.now);
-    }
-    self.update(msg.now);
-    if feedback && self.paced {
-      if estimate.is_none() && !self.estimate_reported {
-        // Pacing (again) at an estimate the stats don't hold: the first
-        // report, or the first since reports stopped.
-        msg.message.add(Attribute::TargetBitrateChanged {
-          bits_per_second: self.estimate,
-        });
-      }
-      self.estimate_reported = true;
-    }
-    if estimate.is_some() && !self.paced {
-      // Not pacing (no congestion feedback negotiated, or none for
-      // FEEDBACK_TIMEOUT): the stats report no estimate, even one the
-      // controller attached without congestion feedback (rtci 0.2 does, on a
-      // connection that negotiated none).
-      msg
-        .message
-        .attributes
-        .retain(|a| !matches!(a, Attribute::TargetBitrateChanged { .. }));
-    }
-    // The engine's pacer follows an estimate going past; the scaled rate
-    // (or the pass-through's) replaces what it set.
-    self.pacer.handle_read(msg)?;
-    self.apply_rate();
-    Ok(())
-  }
-
-  fn poll_read(&mut self) -> Option<TaggedPacket> {
-    self.pacer.poll_read().or_else(|| self.carriers.pop_front())
-  }
-
-  fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-    let Packet::Rtp(rtp) = &msg.message.packet else {
-      // RTCP: the engine's pacer passes it straight on (and takes the
-      // carriers meant for it, the streams' priorities among them).
-      return self.pacer.handle_write(msg);
-    };
-    let bytes = rtp.marshal_size();
-    let (ssrc, sequence_number) = (rtp.header.ssrc, rtp.header.sequence_number);
-    if !self.is_negotiated(rtp.header.ssrc) {
-      self.passed.push_back(msg);
-      return Ok(());
-    }
-    if self.last_feedback.is_none() && self.waiting_since.is_none() {
-      self.waiting_since = Some(msg.now);
-    }
-    self.update(msg.now);
-    if !self.paced && self.pacer.queued() == 0 {
-      self.passed.push_back(msg);
-      return Ok(());
-    }
-    let refused = self.pacer.dropped();
-    self.pacer.handle_write(msg)?;
-    if self.pacer.dropped() > refused {
-      self.refusals.add(bytes);
-      if !self.refusing {
-        self.refusing = true;
-        log::warn!(
-          "webrtc: the pacer's queue is full ({} packets); refusing RTP until it drains",
-          self.pacer.queued()
-        );
-      }
-    } else {
-      self.refusing = false;
-      let bits = (bytes * 8) as f64;
-      self.held.entry(ssrc).or_default().push_back((
-        sequence_number,
-        self.now.unwrap_or_else(Instant::now),
-        bits,
-      ));
-      self.held_bits += bits;
-      self.apply_rate();
-    }
-    Ok(())
-  }
-
-  fn poll_write(&mut self) -> Option<TaggedPacket> {
-    // What the engine pacer releases was written before anything still let
-    // through here.
-    if let Some(out) = self.pacer.poll_write() {
-      if let Packet::Rtp(rtp) = &out.message.packet {
-        self.released(rtp.header.ssrc, rtp.header.sequence_number);
-        self.apply_rate();
-      }
-      return Some(out);
-    }
-    self.passed.pop_front()
-  }
-
-  fn handle_event(&mut self, evt: ()) -> Result<(), Self::Error> {
-    self.pacer.handle_event(evt)
-  }
-
-  fn poll_event(&mut self) -> Option<()> {
-    self.pacer.poll_event()
-  }
-
-  fn handle_timeout(&mut self, now: Instant) -> Result<(), Self::Error> {
-    self.update(now);
-    self.apply_rate();
-    self.pacer.handle_timeout(now)
-  }
-
-  fn poll_timeout(&mut self) -> Option<Instant> {
-    self.pacer.poll_timeout()
-  }
-
-  fn close(&mut self) -> Result<(), Self::Error> {
-    self.pacer.close()
-  }
-}
-
-impl Interceptor for FactorPacer {
-  fn bind_local_stream(&mut self, info: &StreamInfo) {
-    if Self::paces(info) {
-      let ssrcs = std::iter::once(info.ssrc)
-        .chain(info.ssrc_rtx)
-        .chain(info.ssrc_fec)
-        .collect();
-      self.negotiated.insert(info.ssrc, ssrcs);
-    }
-    self.pacer.bind_local_stream(info);
-  }
-
-  fn unbind_local_stream(&mut self, info: &StreamInfo) {
-    self.negotiated.remove(&info.ssrc);
-    self.pacer.unbind_local_stream(info);
-  }
-
-  fn bind_remote_stream(&mut self, info: &StreamInfo) {
-    self.pacer.bind_remote_stream(info);
-  }
-
-  fn unbind_remote_stream(&mut self, info: &StreamInfo) {
-    self.pacer.unbind_remote_stream(info);
+  pub(crate) fn add_many(&self, packets: u64, bytes: u64) {
+    self.packets.fetch_add(packets, Ordering::Relaxed);
+    self.bytes.fetch_add(bytes, Ordering::Relaxed);
   }
 }
 
@@ -1295,55 +819,36 @@ impl<P> FakeFrame<P> {
 /// Whether an encoded video frame is a key frame (audio frames are not
 /// typed): from its bitstream.
 pub fn is_key_frame(mime_type: &str, data: &[u8]) -> bool {
-  match mime_type.to_ascii_lowercase().as_str() {
+  if mime_type.eq_ignore_ascii_case("video/vp8") {
     // RFC 6386 9.1: bit 0 of the frame tag is 0 on a key frame.
-    "video/vp8" => data.first().is_some_and(|b| b & 1 == 0),
+    return data.first().is_some_and(|b| b & 1 == 0);
+  }
+  if mime_type.eq_ignore_ascii_case("video/vp9") {
     // VP9 uncompressed header: frame_marker (2), profile (2, a reserved
     // zero bit for profile 3), show_existing_frame, then frame_type (0 =
     // key).
-    "video/vp9" => data.first().is_some_and(|b| {
+    return data.first().is_some_and(|b| {
       let profile = ((b >> 5) & 1) | (((b >> 4) & 1) << 1);
       let shift = if profile == 3 { 1 } else { 0 };
       (b >> (3 - shift)) & 1 == 0 && (b >> (2 - shift)) & 1 == 0
-    }),
-    "video/h264" => {
-      nal_units(data).any(|n| n.first().is_some_and(|b| b & 0x1f == 5))
-    }
-    "video/h265" => nal_units(data).any(|n| {
+    });
+  }
+  if mime_type.eq_ignore_ascii_case("video/h264") {
+    return crate::media_sink::annex_b_nal_units(data)
+      .any(|n| n.first().is_some_and(|b| b & 0x1f == 5));
+  }
+  if mime_type.eq_ignore_ascii_case("video/h265") {
+    return crate::media_sink::annex_b_nal_units(data).any(|n| {
       n.first()
         .is_some_and(|b| (16..=23).contains(&((b >> 1) & 0x3f)))
-    }),
-    "video/av1" => {
-      // A sequence header OBU (type 1) starts every key frame's temporal
-      // unit.
-      data.iter().take(16).any(|b| (b >> 3) & 0xf == 1)
-    }
-    _ => false,
+    });
   }
-}
-
-/// The NAL units of an Annex B stream.
-fn nal_units(data: &[u8]) -> impl Iterator<Item = &[u8]> {
-  let mut starts = Vec::new();
-  let mut i = 0;
-  while i + 3 <= data.len() {
-    if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
-      starts.push(i + 3);
-      i += 3;
-    } else {
-      i += 1;
-    }
+  if mime_type.eq_ignore_ascii_case("video/av1") {
+    // A sequence header OBU (type 1) starts every key frame's temporal
+    // unit.
+    return data.iter().take(16).any(|b| (b >> 3) & 0xf == 1);
   }
-  let ends: Vec<usize> = starts
-    .iter()
-    .skip(1)
-    .map(|s| s - 3)
-    .chain(std::iter::once(data.len()))
-    .collect();
-  starts
-    .into_iter()
-    .zip(ends)
-    .map(move |(a, b)| &data[a..b.max(a)])
+  false
 }
 
 /// A key frame's size, where its bitstream says it simply (VP8).
@@ -1364,10 +869,13 @@ pub fn frame_size(mime_type: &str, data: &[u8]) -> Option<(u16, u16)> {
 /// another's packets (RTX, RED, ULPFEC, FlexFEC; the engine's
 /// `is_repair_codec`), comfort noise or telephone events.
 fn is_auxiliary_mime(mime: &str) -> bool {
-  let mime = mime.to_ascii_lowercase();
-  let subtype = mime.split_once('/').map_or(mime.as_str(), |(_, s)| s);
-  matches!(subtype, "rtx" | "ulpfec" | "red" | "cn" | "telephone-event")
-    || subtype.starts_with("flexfec")
+  let subtype = mime.split_once('/').map_or(mime, |(_, s)| s);
+  subtype.eq_ignore_ascii_case("rtx")
+    || subtype.eq_ignore_ascii_case("ulpfec")
+    || subtype.eq_ignore_ascii_case("red")
+    || subtype.eq_ignore_ascii_case("cn")
+    || subtype.eq_ignore_ascii_case("telephone-event")
+    || (subtype.len() >= 7 && subtype[..7].eq_ignore_ascii_case("flexfec"))
 }
 
 /// One parameter of an `a=fmtp` line (`name=value;...`), lowercased.
@@ -1389,19 +897,26 @@ fn negotiated_format<'a>(
   wanted: &RTCRtpCodec,
 ) -> Option<&'a RTCRtpCodecParameters> {
   let same = |c: &&RTCRtpCodecParameters| {
-    c.rtp_codec
-      .mime_type
-      .eq_ignore_ascii_case(&wanted.mime_type)
+    !is_auxiliary_mime(&c.rtp_codec.mime_type)
+      && c
+        .rtp_codec
+        .mime_type
+        .eq_ignore_ascii_case(&wanted.mime_type)
       && c.rtp_codec.clock_rate == wanted.clock_rate
       && c.rtp_codec.channels == wanted.channels
   };
-  let mime = wanted.mime_type.to_ascii_lowercase();
-  let bitstream: &[(&str, &str)] = match mime.as_str() {
-    "video/h264" | "video/h265" => &[("packetization-mode", "0")],
-    "video/vp9" => &[("profile-id", "0")],
-    "video/av1" => &[("profile", "0")],
-    _ => &[],
-  };
+  let bitstream: &[(&str, &str)] =
+    if wanted.mime_type.eq_ignore_ascii_case("video/h264")
+      || wanted.mime_type.eq_ignore_ascii_case("video/h265")
+    {
+      &[("packetization-mode", "0")]
+    } else if wanted.mime_type.eq_ignore_ascii_case("video/vp9") {
+      &[("profile-id", "0")]
+    } else if wanted.mime_type.eq_ignore_ascii_case("video/av1") {
+      &[("profile", "0")]
+    } else {
+      &[]
+    };
   codecs
     .iter()
     .filter(same)
@@ -1418,38 +933,13 @@ fn negotiated_format<'a>(
     })
 }
 
-/// The negotiated format a sender's frames go out in, with the payload type
-/// the remote description gave it, from the engine sender's parameters as
-/// the last applied description left them (W3C webrtc-pc 5.2: the codecs
-/// negotiated for sending, in the remote m= line's order of preference):
-/// - a sender fed by an `EncodedMediaTrack` sends its codec, the one its
-///   bytes are already in: the negotiated format that is it, or none, and
-///   then nothing is sent (another format's payload type on its bytes
-///   would have the receiver decode them as that format);
-/// - else the codec the first encoding names (`RTCRtpEncodingParameters`
-///   `codec`, which the engine removes when an answer does not negotiate
-///   it, webrtc-pc 4.4.1.6);
-/// - else the first media format of the list (not a repair format, comfort
-///   noise or telephone events): an answer that leads with H.264 has H.264
-///   sent, whatever the local preferences or offer led with.
-///
-/// The engine's `write_rtp` rewrites a packet whose payload type is not
-/// negotiated to its encoding's format, so a packet cut for the wrong format
-/// would leave labelled as another: what is cut is chosen here, and always
-/// carries a negotiated payload type.
 pub(crate) fn sending_codec(
   params: &RTCRtpSendParameters,
   track_codec: Option<&CodecArg>,
 ) -> Option<RTCRtpCodecParameters> {
-  let codecs: Vec<RTCRtpCodecParameters> = params
-    .rtp_parameters
-    .codecs
-    .iter()
-    .filter(|c| !is_auxiliary_mime(&c.rtp_codec.mime_type))
-    .cloned()
-    .collect();
+  let codecs = &params.rtp_parameters.codecs;
   if let Some(track) = track_codec {
-    return negotiated_format(&codecs, &track.to_codec()).cloned();
+    return negotiated_format(codecs, &track.to_codec()).cloned();
   }
   let named = params
     .encodings
@@ -1457,8 +947,11 @@ pub(crate) fn sending_codec(
     .map(|e| &e.codec)
     .filter(|c| !c.mime_type.is_empty());
   match named {
-    Some(codec) => negotiated_format(&codecs, codec).cloned(),
-    None => codecs.into_iter().next(),
+    Some(codec) => negotiated_format(codecs, codec).cloned(),
+    None => codecs
+      .iter()
+      .find(|c| !is_auxiliary_mime(&c.rtp_codec.mime_type))
+      .cloned(),
   }
 }
 
@@ -1519,8 +1012,13 @@ pub struct MediaState {
   pub sent_video: HashMap<u32, SentVideo>,
   /// The complete video frames each inbound RTP stream (by SSRC) brought.
   pub received_video: HashMap<u32, ReceivedVideo>,
-  /// What this connection's pacer refused ([`FactorPacer`]).
+  /// What this connection's pacer discarded (`OnPacerDiscard`).
   pub pacer_refusals: Arc<PacerRefusals>,
+  /// Last time a pacer discard warning was logged (rate-limited).
+  pub pacer_discard_logged_at: Option<Instant>,
+  /// Handles to the engine's congestion controller and circuit breaker
+  /// when using the host's default interceptor chain.
+  pub interceptor_handles: Option<DefaultInterceptorHandles>,
   /// When each inbound stream (by SSRC) last asked its sender for a key
   /// frame after a loss ([`KEY_FRAME_REQUEST_INTERVAL`]).
   pub loss_key_frame_requests: HashMap<u32, Instant>,
@@ -1595,10 +1093,13 @@ impl SentVideo {
     now: Instant,
   ) {
     self.frames_encoded = self.frames_encoded.saturating_add(1);
-    if is_key_frame(mime_type, data) {
+    let key = is_key_frame(mime_type, data);
+    if key {
       self.key_frames_encoded = self.key_frames_encoded.saturating_add(1);
     }
-    if let Some(size) = crate::media_sink::frame_coded_size(mime_type, data) {
+    if (key || self.size.is_none())
+      && let Some(size) = crate::media_sink::frame_coded_size(mime_type, data)
+    {
       self.size = Some(size);
     }
     self.recent.push_back(now);
@@ -2668,26 +2169,34 @@ impl Core {
     for packet in &mut packets {
       packet.header.timestamp = timestamp;
     }
+    let is_fake = self.media.fake.contains_key(&key);
     let Some(mut sender) = self.pc.rtp_sender(index.into()) else {
       return Ok(false);
     };
     // wpt100:hdrext — the negotiated audio level (RFC 6464) on each packet
     // and the absolute capture time on the frame's first one.
-    let mut extension_id = |uri: &str| {
-      sender
-        .get_parameters()
-        .rtp_parameters
-        .header_extensions
-        .iter()
-        .find(|h| h.uri == uri)
-        .and_then(|h| u8::try_from(h.id).ok())
+    let (level_id, capture_id) = {
+      let exts = &sender.get_parameters().rtp_parameters.header_extensions;
+      let mut level_id = None;
+      let mut capture_id = None;
+      let audio = is_audio_mime(&mime_type);
+      for h in exts {
+        if audio
+          && level_id.is_none()
+          && h.uri == rtci::sdp::extmap::AUDIO_LEVEL_URI
+        {
+          level_id = u8::try_from(h.id).ok();
+        } else if capture_id.is_none()
+          && h.uri == crate::header_extensions::ABS_CAPTURE_TIME_URI
+        {
+          capture_id = u8::try_from(h.id).ok();
+        }
+      }
+      (level_id, capture_id)
     };
-    let level_id = extension_id(rtci::sdp::extmap::AUDIO_LEVEL_URI);
-    let capture_id =
-      extension_id(crate::header_extensions::ABS_CAPTURE_TIME_URI);
     if let Some(id) = level_id
       && let Some(level) =
-        crate::header_extensions::audio_level(&mime_type, data)
+        crate::header_extensions::audio_level_for(&mime_type, data, is_fake)
     {
       let payload = crate::header_extensions::audio_level_payload(level);
       for packet in &mut packets {
@@ -2708,7 +2217,7 @@ impl Core {
     }
     // A video frame that reached the sender counts in its stream's encoder
     // stats, and in `framesSent` when it went out.
-    if mime_type.to_ascii_lowercase().starts_with("video/") {
+    if is_video_mime(&mime_type) {
       let video = self.media.sent_video.entry(ssrc).or_default();
       video.frame(&mime_type, data, sent, now);
       let update = video.update(now);
@@ -3218,466 +2727,102 @@ mod rtp_mtu_tests {
 }
 
 #[cfg(test)]
-mod factor_pacer_tests {
-  use std::sync::Arc;
-  use std::time::Duration;
-  use std::time::Instant;
-
-  use bytes::Bytes;
-  use rtci::interceptor::Attribute;
-  use rtci::interceptor::AttributedPacket;
+mod media_stack_tests {
   use rtci::interceptor::GCC_INITIAL_BITRATE;
   use rtci::interceptor::Interceptor;
-  use rtci::interceptor::PacerBuilder;
-  use rtci::interceptor::Packet;
-  use rtci::interceptor::RTCPFeedback;
-  use rtci::interceptor::RTPHeaderExtension;
-  use rtci::interceptor::StreamInfo;
-  use rtci::interceptor::TaggedPacket;
-  use rtci::rtcp::transport_feedbacks::cc_feedback_report::CcFeedbackReport;
-  use rtci::rtcp::transport_feedbacks::transport_layer_cc::TransportLayerCc;
-  use rtci::sansio::Protocol;
-  use rtci::shared::TransportContext;
-  use rtci::shared::marshal::MarshalSize;
+  use rtci::interceptor::Slot;
+  use rtci::peer_connection::configuration::BehaviourProfile;
+  use rtci::peer_connection::configuration::media_engine::MediaEngine;
 
-  use super::FEEDBACK_TIMEOUT;
-  use super::FactorPacer;
-  use super::PACING_FACTOR;
   use super::PacerRefusals;
-  use super::QUEUE_TIME_LIMIT;
+  use super::media_stack;
+  use super::media_stack_for_profile;
+  use super::media_stack_with_engine;
+  use super::media_stack_with_handles;
 
-  const SSRC: u32 = 1234;
-
-  fn rtcp(
-    now: Instant,
-    packet: Box<dyn rtci::rtcp::Packet>,
-    estimate: Option<f64>,
-  ) -> TaggedPacket {
-    let mut message = AttributedPacket::new(Packet::Rtcp(vec![packet]));
-    if let Some(bits_per_second) = estimate {
-      message.add(Attribute::TargetBitrateChanged { bits_per_second });
-    }
-    TaggedPacket {
-      now,
-      transport: TransportContext::default(),
-      message,
-    }
-  }
-
-  /// A receiver report: not congestion feedback, but the estimate the
-  /// controller attaches makes it one.
-  fn feedback(estimate: Option<f64>) -> TaggedPacket {
-    rtcp(
-      Instant::now(),
-      Box::new(rtci::rtcp::receiver_report::ReceiverReport::default()),
-      estimate,
-    )
-  }
-
-  fn twcc(now: Instant, estimate: Option<f64>) -> TaggedPacket {
-    rtcp(now, Box::new(TransportLayerCc::default()), estimate)
-  }
-
-  fn ccfb(now: Instant) -> TaggedPacket {
-    rtcp(now, Box::new(CcFeedbackReport::default()), None)
-  }
-
-  fn rtp(now: Instant, ssrc: u32, seq: u16) -> TaggedPacket {
-    TaggedPacket {
-      now,
-      transport: TransportContext::default(),
-      message: AttributedPacket::new(Packet::Rtp(rtci::rtp::packet::Packet {
-        header: rtci::rtp::Header {
-          version: 2,
-          sequence_number: seq,
-          ssrc,
-          ..Default::default()
-        },
-        payload: Bytes::from(vec![0u8; 1000]),
-      })),
-    }
-  }
-
-  /// A stream that negotiated the transport-wide sequence number (TWCC).
-  fn twcc_stream(ssrc: u32) -> StreamInfo {
-    StreamInfo {
-      ssrc,
-      rtp_header_extensions: vec![RTPHeaderExtension {
-        uri: rtci::sdp::extmap::TRANSPORT_CC_URI.to_string(),
-        id: 5,
-      }],
-      ..Default::default()
-    }
-  }
-
-  /// A stream that negotiated RFC 8888 feedback (`ack ccfb`) only.
-  fn ccfb_stream(ssrc: u32) -> StreamInfo {
-    StreamInfo {
-      ssrc,
-      rtcp_feedback: vec![RTCPFeedback {
-        typ: "ack".to_string(),
-        parameter: "ccfb".to_string(),
-      }],
-      ..Default::default()
-    }
-  }
-
-  /// What leaves a paced stream at once: the engine pacer starts with one
-  /// burst in its bucket and refills it to one burst (draft-ietf-rmcat-gcc-02
-  /// section 4: the rate times 5 ms, at least one full-sized packet), which
-  /// at the initial rate is one of these packets.
-  const BURST: usize = 1;
-
-  fn pacer() -> FactorPacer {
-    FactorPacer::new(Arc::default())
-  }
-
-  /// Writes `count` RTP packets at `now` and returns how many came straight
-  /// out (unpaced), without a timeout releasing them.
-  fn write(p: &mut FactorPacer, now: Instant, ssrc: u32, count: u16) -> usize {
-    for seq in 0..count {
-      p.handle_write(rtp(now, ssrc, seq)).unwrap();
-    }
-    drain(p)
-  }
-
-  fn drain(p: &mut FactorPacer) -> usize {
-    std::iter::from_fn(|| p.poll_write()).count()
-  }
-
-  /// The estimates the packets read through it carry to the stats.
-  fn reported(p: &mut FactorPacer) -> Vec<f64> {
-    std::iter::from_fn(|| p.poll_read())
-      .filter_map(|out| FactorPacer::estimate(&out))
-      .collect()
-  }
-
-  // A congestion controller estimate paces at PACING_FACTOR times it, and the
-  // feedback that carried it goes on with the estimate itself (what the stats
-  // report).
   #[test]
-  fn paces_at_the_factor_times_the_estimate() {
-    let mut p = pacer();
-    p.bind_local_stream(&twcc_stream(SSRC));
-    assert_eq!(p.target_bitrate(), GCC_INITIAL_BITRATE * PACING_FACTOR);
-    p.handle_read(feedback(Some(400_000.0))).unwrap();
-    assert_eq!(p.target_bitrate(), 400_000.0 * PACING_FACTOR);
-    assert_eq!(reported(&mut p), vec![400_000.0]);
-  }
-
-  // Feedback without an estimate leaves the rate alone.
-  #[test]
-  fn keeps_the_rate_without_an_estimate() {
-    let mut p = pacer();
-    p.bind_local_stream(&twcc_stream(SSRC));
-    p.handle_read(feedback(Some(500_000.0))).unwrap();
-    p.handle_read(feedback(None)).unwrap();
-    assert_eq!(p.target_bitrate(), 500_000.0 * PACING_FACTOR);
-  }
-
-  // A stream that negotiated neither TWCC nor `ack ccfb` is not paced: the
-  // remote never reports on it, so the estimate would never leave its
-  // initial value (PR-02: every such connection was held near 750 kb/s).
-  // Its packets come straight out, however fast they are written.
-  #[test]
-  fn passes_a_stream_without_feedback_through() {
-    let mut p = pacer();
-    p.bind_local_stream(&StreamInfo {
-      ssrc: SSRC,
-      ..Default::default()
-    });
-    let now = Instant::now();
-    assert_eq!(write(&mut p, now, SSRC, 500), 500);
-    // Seconds later, still nothing held.
-    assert_eq!(write(&mut p, now + Duration::from_secs(10), SSRC, 500), 500);
-    assert_eq!(p.refusals.get(), (0, 0));
-    // No estimate reaches the stats.
-    assert!(reported(&mut p).is_empty());
-  }
-
-  // An unbound SSRC (no stream negotiated anything) passes through too.
-  #[test]
-  fn passes_an_unbound_stream_through() {
-    let mut p = pacer();
-    assert_eq!(write(&mut p, Instant::now(), SSRC, 100), 100);
-  }
-
-  // A stream that negotiated TWCC is paced from its first packet, at the
-  // initial rate: the packets wait for the pacer's budget.
-  #[test]
-  fn paces_a_stream_that_negotiated_twcc() {
-    let mut p = pacer();
-    p.bind_local_stream(&twcc_stream(SSRC));
-    let now = Instant::now();
-    assert!(write(&mut p, now, SSRC, 100) <= BURST);
-    p.handle_timeout(now).unwrap();
-    let released = drain(&mut p);
-    assert!(released < 100, "released {released}");
-  }
-
-  // RFC 8888 feedback (`ack ccfb`) counts as congestion feedback too.
-  #[test]
-  fn paces_a_stream_that_negotiated_ccfb() {
-    let mut p = pacer();
-    p.bind_local_stream(&ccfb_stream(SSRC));
-    let now = Instant::now();
-    assert!(write(&mut p, now, SSRC, 10) <= BURST);
-    // An RFC 8888 report keeps it paced past the feedback timeout.
-    let later = now + FEEDBACK_TIMEOUT - Duration::from_millis(100);
-    p.handle_read(ccfb(later)).unwrap();
+  fn default_media_stack_preserves_default_media_chain_and_handles() {
+    let (_me, registry, handles) = media_stack_with_handles(None).unwrap();
+    // Slot::Pacer and Slot::CongestionControl must stay on rtci's built-in
+    // interceptors (not clobbered by legacy FactorPacer).
+    let slots = registry.slots();
+    let cc_name = slots
+      .iter()
+      .find(|(slot, _)| *slot == Slot::CongestionControl)
+      .map(|(_, name)| name.as_str())
+      .expect("CongestionControl slot registered");
+    let pacer_name = slots
+      .iter()
+      .find(|(slot, _)| *slot == Slot::Pacer)
+      .map(|(_, name)| name.as_str())
+      .expect("Pacer slot registered");
+    assert_eq!(cc_name, "CongestionControlInterceptor<Gcc>");
+    assert_eq!(pacer_name, "PacerInterceptor");
+    // Built chain must use rtci's zero-vtable DefaultMediaChain fast path.
+    let built = registry.build();
     assert!(
-      write(&mut p, later + Duration::from_millis(500), SSRC, 10) <= BURST
+      built.supports_raw_rtcp_read(),
+      "media_stack() must preserve rtci DefaultMediaChain fast path"
     );
+    assert_eq!(handles.transports.target_bitrate(), GCC_INITIAL_BITRATE);
   }
 
-  // Only the negotiated stream is paced: another stream of the same
-  // connection that negotiated nothing passes beside it.
   #[test]
-  fn paces_only_the_negotiated_streams() {
-    let mut p = pacer();
-    p.bind_local_stream(&twcc_stream(SSRC));
-    p.bind_local_stream(&StreamInfo {
-      ssrc: SSRC + 1,
-      ..Default::default()
-    });
-    let now = Instant::now();
-    assert!(write(&mut p, now, SSRC, 10) <= BURST);
-    assert_eq!(write(&mut p, now, SSRC + 1, 10), 10);
-  }
-
-  // While reports keep coming, it keeps pacing, however long the call.
-  #[test]
-  fn keeps_pacing_while_feedback_arrives() {
-    let mut p = pacer();
-    p.bind_local_stream(&twcc_stream(SSRC));
-    let start = Instant::now();
-    for i in 0..20 {
-      let now = start + Duration::from_millis(250) * i;
-      p.handle_read(twcc(now, None)).unwrap();
-      assert!(write(&mut p, now, SSRC, 5) <= BURST, "at {i}");
-      p.handle_timeout(now).unwrap();
-      drain(&mut p);
-    }
-  }
-
-  // Negotiated, but no report within FEEDBACK_TIMEOUT of the first packet:
-  // what was held goes at the next wake-up and later packets pass straight
-  // through; the next report resumes pacing at its estimate.
-  #[test]
-  fn falls_back_without_feedback_then_resumes() {
-    let mut p = pacer();
-    p.bind_local_stream(&twcc_stream(SSRC));
-    let start = Instant::now();
-    let first = write(&mut p, start, SSRC, 100);
-    assert!(first <= BURST);
-    let before = start + FEEDBACK_TIMEOUT - Duration::from_millis(1);
-    let second = write(&mut p, before, SSRC, 1);
-    assert!(second <= BURST, "still paced");
-    let after = start + FEEDBACK_TIMEOUT;
-    p.handle_timeout(after).unwrap();
-    assert_eq!(
-      drain(&mut p),
-      101 - first - second,
-      "the held packets all go"
-    );
-    assert_eq!(write(&mut p, after, SSRC, 200), 200);
-    // A report: paced again, at its estimate.
-    let resumed = after + Duration::from_secs(5);
-    p.handle_read(twcc(resumed, Some(400_000.0))).unwrap();
-    assert_eq!(p.target_bitrate(), 400_000.0 * PACING_FACTOR);
-    let third = write(&mut p, resumed, SSRC, 10);
-    assert!(third <= BURST);
-    // And reports that stop after that fall back the same way.
-    let stopped = resumed + FEEDBACK_TIMEOUT;
-    p.handle_timeout(stopped).unwrap();
-    assert_eq!(drain(&mut p), 10 - third);
-    assert_eq!(write(&mut p, stopped, SSRC, 10), 10);
-  }
-
-  // rtci 0.4's pacer interleaves the streams waiting in it (by priority,
-  // RFC 8835 section 4.1) instead of releasing them in the order written:
-  // what this pacer counts as held stays the bits of the packets still in
-  // it, whichever stream's leave first, so the backlog rate is right.
-  #[test]
-  fn counts_what_it_holds_when_streams_interleave() {
-    const OTHER: u32 = 5678;
-    fn sized(now: Instant, ssrc: u32, seq: u16, len: usize) -> TaggedPacket {
-      let mut packet = rtp(now, ssrc, seq);
-      if let Packet::Rtp(rtp) = &mut packet.message.packet {
-        rtp.payload = Bytes::from(vec![0u8; len]);
-      }
-      packet
-    }
-    let bits = |ssrc: u32, seq: u16| {
-      let len = if ssrc == SSRC { 1000 } else { 300 };
-      match &sized(Instant::now(), ssrc, seq, len).message.packet {
-        Packet::Rtp(rtp) => (rtp.marshal_size() * 8) as f64,
-        _ => unreachable!("an RTP packet"),
-      }
-    };
-    let mut p = pacer();
-    p.bind_local_stream(&twcc_stream(SSRC));
-    p.bind_local_stream(&twcc_stream(OTHER));
-    let start = Instant::now();
-    let mut waiting: Vec<(u32, u16)> = Vec::new();
-    for seq in 0..40 {
-      p.handle_write(sized(start, SSRC, seq, 1000)).unwrap();
-      waiting.push((SSRC, seq));
-    }
-    for seq in 0..40 {
-      p.handle_write(sized(start, OTHER, seq, 300)).unwrap();
-      waiting.push((OTHER, seq));
-    }
-    let mut now = start;
-    let mut order = Vec::new();
-    while !waiting.is_empty() {
-      p.handle_read(twcc(now, None)).unwrap();
-      p.handle_timeout(now).unwrap();
-      while let Some(out) = p.poll_write() {
-        if let Packet::Rtp(rtp) = out.message.packet {
-          let id = (rtp.header.ssrc, rtp.header.sequence_number);
-          waiting.retain(|w| *w != id);
-          order.push(rtp.header.ssrc);
-        }
-      }
-      let expected: f64 = waiting.iter().map(|&(s, q)| bits(s, q)).sum();
-      assert!(
-        (p.held_bits() - expected).abs() < 1.0,
-        "holds {} bits, {} wait",
-        p.held_bits(),
-        expected
-      );
-      if waiting.is_empty() {
-        break;
-      }
-      now = p.poll_timeout().expect("a release is due").max(now);
-    }
-    assert_eq!(p.held_bits(), 0.0);
-    // Each stream left in its own order; the other stream started before
-    // the first had gone (they shared the path).
-    let first_other = order.iter().position(|s| *s == OTHER).unwrap();
-    let last_first = order.iter().rposition(|s| *s == SSRC).unwrap();
-    assert!(first_other < last_first, "interleaved: {order:?}");
-  }
-
-  // A packet written while the held ones haven't gone yet waits behind them,
-  // so the stream keeps its order.
-  #[test]
-  fn keeps_a_streams_order_when_falling_back() {
-    let mut p = pacer();
-    p.bind_local_stream(&twcc_stream(SSRC));
-    let start = Instant::now();
-    let first = write(&mut p, start, SSRC, 50);
-    assert!(first <= BURST);
-    let after = start + FEEDBACK_TIMEOUT;
-    p.handle_write(rtp(after, SSRC, 50)).unwrap();
-    p.handle_timeout(after).unwrap();
-    let order: Vec<u16> = std::iter::from_fn(|| p.poll_write())
-      .map(|out| match out.message.packet {
-        Packet::Rtp(rtp) => rtp.header.sequence_number,
-        _ => unreachable!("only RTP was written"),
-      })
-      .collect();
-    assert_eq!(order, (first as u16..=50).collect::<Vec<_>>());
-  }
-
-  // The stats hold an estimate only while it paces at one: the initial
-  // estimate with the first report, the controller's after that, none once
-  // reports stop (`availableOutgoingBitrate` absent, `targetBitrate` 0), and
-  // the last one again with the next report.
-  #[test]
-  fn reports_an_estimate_only_while_pacing() {
-    let mut p = pacer();
-    p.bind_local_stream(&twcc_stream(SSRC));
-    let start = Instant::now();
-    write(&mut p, start, SSRC, 1);
-    assert!(reported(&mut p).is_empty(), "nothing before a report");
-    let first = start + Duration::from_millis(100);
-    p.handle_read(twcc(first, None)).unwrap();
-    assert_eq!(reported(&mut p), vec![GCC_INITIAL_BITRATE]);
-    p.handle_read(twcc(first, Some(500_000.0))).unwrap();
-    assert_eq!(reported(&mut p), vec![500_000.0]);
-    p.handle_read(twcc(first, None)).unwrap();
-    assert!(reported(&mut p).is_empty(), "unchanged: nothing new");
-    p.handle_timeout(first + FEEDBACK_TIMEOUT).unwrap();
-    let carrier = p.poll_read().expect("the estimate is withdrawn");
+  fn chrome_profile_is_not_clobbered() {
+    let (me, registry, handles) =
+      media_stack_with_handles(Some(BehaviourProfile::Chrome)).unwrap();
+    assert_eq!(me.behaviour_profile(), BehaviourProfile::Chrome);
+    let slots = registry.slots();
+    let cc_name = slots
+      .iter()
+      .find(|(slot, _)| *slot == Slot::CongestionControl)
+      .map(|(_, name)| name.as_str())
+      .expect("CongestionControl slot registered");
+    let pacer_name = slots
+      .iter()
+      .find(|(slot, _)| *slot == Slot::Pacer)
+      .map(|(_, name)| name.as_str())
+      .expect("Pacer slot registered");
+    assert_eq!(cc_name, "CongestionControlInterceptor<Gcc>");
+    assert_eq!(pacer_name, "PacerInterceptor");
+    // Chrome profile disables the RFC 8083 circuit breaker.
     assert!(
-      matches!(&carrier.message.packet, Packet::Rtcp(packets) if packets.is_empty())
+      !slots.iter().any(|(slot, _)| *slot == Slot::CircuitBreaker),
+      "Chrome profile must keep circuit_breaker disabled"
     );
-    assert_eq!(FactorPacer::estimate(&carrier), Some(0.0));
-    assert!(p.poll_read().is_none());
-    let back = first + FEEDBACK_TIMEOUT * 2;
-    p.handle_read(twcc(back, None)).unwrap();
-    assert_eq!(reported(&mut p), vec![500_000.0]);
+    assert_eq!(handles.transports.target_bitrate(), GCC_INITIAL_BITRATE);
   }
 
-  // A packet the full queue refuses is counted, with its bytes, for the
-  // candidate pair's `packetsDiscardedOnSend` / `bytesDiscardedOnSend`.
   #[test]
-  fn counts_what_a_full_queue_refuses() {
-    let refusals = Arc::new(PacerRefusals::default());
-    let mut p = FactorPacer::with_pacer(
-      PacerBuilder::new()
-        .with_target_bitrate(GCC_INITIAL_BITRATE * PACING_FACTOR)
-        .with_queue_time_limit(None)
-        .with_queue_limit(4)
-        .build(),
-      refusals.clone(),
+  fn custom_engine_chrome_profile_is_preserved() {
+    let mut me = MediaEngine::for_profile(BehaviourProfile::Chrome);
+    me.register_default_codecs().unwrap();
+    let (me, registry) = media_stack_with_engine(me).unwrap();
+    assert_eq!(me.behaviour_profile(), BehaviourProfile::Chrome);
+    let slots = registry.slots();
+    assert!(
+      slots
+        .iter()
+        .any(|(slot, name)| *slot == Slot::Pacer && name == "PacerInterceptor")
     );
-    p.bind_local_stream(&twcc_stream(SSRC));
-    let now = Instant::now();
-    let released = write(&mut p, now, SSRC, 10);
-    assert!(released <= BURST);
-    let size = match &rtp(now, SSRC, 0).message.packet {
-      Packet::Rtp(rtp) => rtp.marshal_size() as u64,
-      _ => unreachable!("an RTP packet"),
-    };
-    // Ten written: what left at once, four queued, the rest refused.
-    let refused = (10 - released - 4) as u64;
-    assert_eq!(refusals.get(), (refused, refused * size));
+    assert!(!slots.iter().any(|(slot, _)| *slot == Slot::CircuitBreaker));
   }
 
-  // A backlog drains within QUEUE_TIME_LIMIT whatever the estimate: 1,000
-  // packets (about 8 Mb) at the initial 750 kb/s would take over 10 s; the
-  // pacer releases them faster instead, while feedback keeps it pacing.
   #[test]
-  fn drains_a_backlog_within_the_queue_time_limit() {
-    let mut p = pacer();
-    p.bind_local_stream(&twcc_stream(SSRC));
-    let start = Instant::now();
-    let mut released = write(&mut p, start, SSRC, 1000);
-    assert!(released <= BURST);
-    let mut now = start;
-    while released < 1000 {
-      p.handle_read(twcc(now, None)).unwrap();
-      p.handle_timeout(now).unwrap();
-      released += drain(&mut p);
-      if released == 1000 {
-        break;
-      }
-      now = p.poll_timeout().expect("a release is due").max(now);
-      assert!(
-        now <= start + QUEUE_TIME_LIMIT + Duration::from_millis(100),
-        "{released} of 1000 released after {:?}",
-        now - start
-      );
-    }
-    // Drained, it paces at the estimate again.
-    assert_eq!(p.target_bitrate(), GCC_INITIAL_BITRATE * PACING_FACTOR);
+  fn rfc_profile_preserves_default_media_chain() {
+    let (_me, registry) =
+      media_stack_for_profile(BehaviourProfile::Rfc).unwrap();
+    assert!(registry.build().supports_raw_rtcp_read());
+    let (_me2, registry2) = media_stack().unwrap();
+    assert!(registry2.build().supports_raw_rtcp_read());
   }
 
-  // Audio is never paced, even where it negotiated feedback: it doesn't wait
-  // behind video in the queue.
   #[test]
-  fn does_not_pace_audio() {
-    let mut p = pacer();
-    p.bind_local_stream(&StreamInfo {
-      mime_type: "audio/opus".to_string(),
-      ..twcc_stream(SSRC)
-    });
-    p.bind_local_stream(&twcc_stream(SSRC + 1));
-    let now = Instant::now();
-    assert!(write(&mut p, now, SSRC + 1, 100) <= BURST);
-    assert_eq!(write(&mut p, now, SSRC, 50), 50);
+  fn pacer_refusals_counts_packets_and_bytes() {
+    let refusals = PacerRefusals::default();
+    assert_eq!(refusals.get(), (0, 0));
+    refusals.add_many(3, 3600);
+    refusals.add_many(2, 2400);
+    assert_eq!(refusals.get(), (5, 6000));
   }
 }

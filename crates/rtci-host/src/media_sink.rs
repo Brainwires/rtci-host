@@ -141,9 +141,7 @@ impl Core {
       .collect();
     for key in silent {
       self.rearm_unmute(key);
-      self
-        .events
-        .push_back(JsEvent::TrackMute { transceiver: key });
+      self.push_event(JsEvent::TrackMute { transceiver: key });
     }
   }
 
@@ -165,10 +163,11 @@ impl Core {
       };
       self.sinks.codecs.insert(key, (pt, mime));
     }
-    let Some(mime) = self.sinks.codecs.get(&key).map(|(_, m)| m.clone()) else {
+    let Some((_, mime)) = self.sinks.codecs.get(&key) else {
       return out;
     };
-    if let Some(size) = packet_coded_size(&mime, &packet.payload)
+    let mime_str = mime.as_str();
+    if let Some(size) = packet_coded_size(mime_str, &packet.payload)
       && self.sinks.sizes.get(&key) != Some(&size)
     {
       self.sinks.sizes.insert(key, size);
@@ -178,7 +177,7 @@ impl Core {
       return out;
     };
     if slot.as_ref().is_none_or(|(p, _)| *p != pt) {
-      *slot = Some((pt, FrameAssembler::new(pt, &mime)));
+      *slot = Some((pt, FrameAssembler::new(pt, mime_str)));
     }
     let Some((_, assembler)) = slot.as_mut() else {
       return out;
@@ -189,7 +188,7 @@ impl Core {
     // A key frame names its size itself (an SPS sent in fragments, which
     // the packets alone don't show).
     if frame.key_frame
-      && let Some(size) = frame_coded_size(&mime, &frame.data)
+      && let Some(size) = frame_coded_size(mime_str, &frame.data)
       && self.sinks.sizes.get(&key) != Some(&size)
     {
       self.sinks.sizes.insert(key, size);
@@ -197,7 +196,7 @@ impl Core {
     }
     out.frame = Some(SinkFrame {
       key_frame: frame.key_frame,
-      mime_type: mime,
+      mime_type: frame.info.mime_type,
       rtp_timestamp: frame.info.rtp_timestamp,
       width_height: self.sinks.sizes.get(&key).copied(),
       data: frame.data,
@@ -227,79 +226,89 @@ pub fn packet_coded_size(
 ) -> Option<(u32, u32)> {
   use rtci::rtp::codec;
   // Padding, or an emptied ULPFEC packet: no media to size.
-  if payload.is_empty() {
+  let first = *payload.first()?;
+  if mime_type.eq_ignore_ascii_case("video/vp8") {
+    // RFC 7741: S (0x10) must be 1 and PID (0x07) must be 0 on a keyframe
+    // start packet; skip depacketizing all continuation packets.
+    if first & 0x17 != 0x10 {
+      return None;
+    }
+    let mut p = codec::vp8::Vp8Packet::default();
+    let frame = p.depacketize(payload).ok()?;
+    if p.s == 0 || p.pid != 0 {
+      return None;
+    }
+    return crate::media::frame_size("video/vp8", &frame)
+      .map(|(w, h)| (w as u32, h as u32));
+  }
+  if mime_type.eq_ignore_ascii_case("video/vp9") {
+    // RFC 9628: only packets with B (0x08, start of frame) or V (0x02,
+    // scalability structure) can carry frame dimensions.
+    if first & 0x0a == 0 {
+      return None;
+    }
+    let mut p = codec::vp9::Vp9Packet::default();
+    let frame = p.depacketize(payload).ok()?;
+    if p.b
+      && let Some(size) = vp9_frame_size(&frame)
+    {
+      return Some(size);
+    }
+    // A scalability structure names each spatial layer's size; the
+    // highest layer is the one shown.
+    if p.v && p.y {
+      let w = *p.width.last()?;
+      let h = *p.height.last()?;
+      return Some((w as u32, h as u32));
+    }
     return None;
   }
-  match mime_type.to_ascii_lowercase().as_str() {
-    "video/vp8" => {
-      let mut p = codec::vp8::Vp8Packet::default();
-      let frame = p.depacketize(payload).ok()?;
-      if p.s == 0 || p.pid != 0 {
-        return None;
-      }
-      crate::media::frame_size("video/vp8", &frame)
-        .map(|(w, h)| (w as u32, h as u32))
-    }
-    "video/vp9" => {
-      let mut p = codec::vp9::Vp9Packet::default();
-      let frame = p.depacketize(payload).ok()?;
-      if p.b
-        && let Some(size) = vp9_frame_size(&frame)
-      {
-        return Some(size);
-      }
-      // A scalability structure names each spatial layer's size; the
-      // highest layer is the one shown.
-      if p.v && p.y {
-        let w = *p.width.last()?;
-        let h = *p.height.last()?;
-        return Some((w as u32, h as u32));
-      }
-      None
-    }
-    "video/h264" => {
-      let first = *payload.first()?;
-      match first & 0x1f {
-        7 => h264_sps_size(payload),
-        // STAP-A: NAL units, each after its 16-bit size.
-        24 => aggregated_nal_units(&payload[1..])
-          .find(|n| n.first().is_some_and(|b| b & 0x1f == 7))
-          .and_then(h264_sps_size),
-        _ => None,
-      }
-    }
-    "video/h265" => {
-      let first = *payload.first()?;
-      match (first >> 1) & 0x3f {
-        33 => h265_sps_size(payload),
-        // An aggregation packet: a 2-byte header, then NAL units each
-        // after its 16-bit size (no DONL: sprop-max-don-diff is never
-        // negotiated here).
-        48 => aggregated_nal_units(payload.get(2..)?)
-          .find(|n| n.first().is_some_and(|b| (b >> 1) & 0x3f == 33))
-          .and_then(h265_sps_size),
-        _ => None,
-      }
-    }
-    _ => None,
+  if mime_type.eq_ignore_ascii_case("video/h264") {
+    return match first & 0x1f {
+      7 => h264_sps_size(payload),
+      // STAP-A: NAL units, each after its 16-bit size.
+      24 => aggregated_nal_units(&payload[1..])
+        .find(|n| n.first().is_some_and(|b| b & 0x1f == 7))
+        .and_then(h264_sps_size),
+      _ => None,
+    };
   }
+  if mime_type.eq_ignore_ascii_case("video/h265") {
+    return match (first >> 1) & 0x3f {
+      33 => h265_sps_size(payload),
+      // An aggregation packet: a 2-byte header, then NAL units each
+      // after its 16-bit size (no DONL: sprop-max-don-diff is never
+      // negotiated here).
+      48 => aggregated_nal_units(payload.get(2..)?)
+        .find(|n| n.first().is_some_and(|b| (b >> 1) & 0x3f == 33))
+        .and_then(h265_sps_size),
+      _ => None,
+    };
+  }
+  None
 }
 
 /// The coded size an encoded video frame names (a key frame of VP8 or VP9,
 /// or an Annex B access unit with an H.264 / H.265 SPS).
 pub fn frame_coded_size(mime_type: &str, data: &[u8]) -> Option<(u32, u32)> {
-  match mime_type.to_ascii_lowercase().as_str() {
-    "video/vp8" => crate::media::frame_size("video/vp8", data)
-      .map(|(w, h)| (w as u32, h as u32)),
-    "video/vp9" => vp9_frame_size(data),
-    "video/h264" => annex_b_nal_units(data)
-      .find(|n| n.first().is_some_and(|b| b & 0x1f == 7))
-      .and_then(h264_sps_size),
-    "video/h265" => annex_b_nal_units(data)
-      .find(|n| n.first().is_some_and(|b| (b >> 1) & 0x3f == 33))
-      .and_then(h265_sps_size),
-    _ => None,
+  if mime_type.eq_ignore_ascii_case("video/vp8") {
+    return crate::media::frame_size("video/vp8", data)
+      .map(|(w, h)| (w as u32, h as u32));
   }
+  if mime_type.eq_ignore_ascii_case("video/vp9") {
+    return vp9_frame_size(data);
+  }
+  if mime_type.eq_ignore_ascii_case("video/h264") {
+    return annex_b_nal_units(data)
+      .find(|n| n.first().is_some_and(|b| b & 0x1f == 7))
+      .and_then(h264_sps_size);
+  }
+  if mime_type.eq_ignore_ascii_case("video/h265") {
+    return annex_b_nal_units(data)
+      .find(|n| n.first().is_some_and(|b| (b >> 1) & 0x3f == 33))
+      .and_then(h265_sps_size);
+  }
+  None
 }
 
 /// The NAL units of an aggregation packet's body: `<u16 size><NAL unit>`...
@@ -318,27 +327,37 @@ fn aggregated_nal_units(mut rest: &[u8]) -> impl Iterator<Item = &[u8]> {
   })
 }
 
-/// The NAL units of an Annex B stream.
-fn annex_b_nal_units(data: &[u8]) -> impl Iterator<Item = &[u8]> {
-  let mut starts = Vec::new();
-  let mut i = 0;
-  while i + 3 <= data.len() {
-    if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
-      starts.push(i + 3);
-      i += 3;
-    } else {
+/// The NAL units of an Annex B stream (zero-allocation lazy scan).
+pub(crate) fn annex_b_nal_units(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+  fn find_start_code(data: &[u8], from: usize) -> Option<usize> {
+    let mut i = from;
+    while i + 3 <= data.len() {
+      if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+        return Some(i);
+      }
       i += 1;
     }
+    None
   }
-  let mut ends: Vec<usize> = starts.iter().skip(1).map(|s| s - 3).collect();
-  ends.push(data.len());
-  starts.into_iter().zip(ends).map(move |(a, b)| {
+  let mut next_start = find_start_code(data, 0).map(|pos| pos + 3);
+  std::iter::from_fn(move || {
+    let start = next_start?;
+    let next = find_start_code(data, start);
+    let mut end = match next {
+      Some(pos) => {
+        next_start = Some(pos + 3);
+        pos
+      }
+      None => {
+        next_start = None;
+        data.len()
+      }
+    };
     // A 4-byte start code leaves a zero byte before the next one.
-    let mut end = b.max(a);
-    while end > a && data[end - 1] == 0 {
+    while end > start && data[end - 1] == 0 {
       end -= 1;
     }
-    &data[a..end]
+    Some(&data[start..end])
   })
 }
 
