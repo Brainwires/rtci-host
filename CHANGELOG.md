@@ -7,6 +7,35 @@ may break).
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-26
+
+A 0.x minor bump because `rtci`'s types are in this crate's API.
+
+### Changed
+
+- Built on `rtci` 1.5.1 (`rtci = "1.5.1"`). Zero breaking changes from `rtci`
+  1.3.0 — no `rtci-host` public API changed.
+- Picks up `rtci` 1.4.0 through 1.5.1: continuous ICE renomination for
+  zero-drop Wi-Fi↔5G handover, RFC 8016 TURN Mobility, sans-I/O HTTP `CONNECT`
+  & SOCKS5 proxy clients, WebSocket-tunnelled TURN framing, ring-buffered
+  `FlightRecorder` & deterministic replay, core protocol internal typestate
+  hardening across `rtci-srtp` / `rtci-dtls` / `rtci-ice` / `rtci-sctp` /
+  `rtci-turn`, and 193 Lean 4 formal proofs.
+
+## [0.10.0] - 2026-12-23
+
+### Changed
+
+- Built on `rtci` 1.3.0 (`rtci = "1.3.0"`).
+
+## [0.9.0] - 2026-12-20
+
+### Changed
+
+- Built on `rtci` 1.2.0 (`rtci = "1.2.0"`), with Chrome BWE/`DefaultMediaChain`
+  preservation, TURN lifecycle/framing fixes, bounded queues, and tighter media
+  hot paths.
+
 ## [0.8.0] - 2026-12-18
 
 Browser-embedding release preparing `rtci-host` for pure-Rust embedders
